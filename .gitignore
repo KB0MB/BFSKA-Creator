@@ -1,0 +1,12 @@
+bin/
+obj/
+.vs/
+Native/obj/
+*.user
+*.tmp
+TestOutput/
+*.log
+preview*.png
+preview*.txt
+Dependencies/**/*.dll
+Dependencies/*.dll

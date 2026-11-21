@@ -1,0 +1,21 @@
+{
+  "Sources": [
+    {
+      "Source": "TOTK romfs/Model/Player_Animation.anim.bfres.zs",
+      "Sha256": "dd5c90b02f33f7828758cedcb35f1125a7bd2ecde3c252537676f23be6921537",
+      "TotalAnimations": 1560,
+      "LoopingAnimations": 542
+    },
+    {
+      "Source": "TOTK romfs/Model/Player_Demo_Animation.anim.bfres.zs",
+      "Sha256": "bfc0487858e7e94fca10ef1f9ddab0955ba5fb9b03e2644551b8db72fd26ebe1",
+      "TotalAnimations": 88,
+      "LoopingAnimations": 14
+    }
+  ],
+  "TotalAnimations": 1648,
+  "UniqueAnimations": 1648,
+  "DuplicateNames": 0,
+  "LoopingAnimations": 556,
+  "Format": "UTF-8 animation names, one per LF-delimited line, ordinal sorted, gzip compressed"
+}

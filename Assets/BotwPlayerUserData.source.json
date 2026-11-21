@@ -1,0 +1,8 @@
+{
+  "Source": "BOTW Switch Pack/TitleBG.pack",
+  "Entry": "Model/Player_Animation.sbfres",
+  "Sha256": "876a89c002e90002af7777e1e075d2da9f807c968ef900800b0646e70bda9424",
+  "TotalAnimations": 1167,
+  "AnimationsWithUserData": 861,
+  "Format": "gzip compressed JSON: animation name -> ordered typed User Data fields"
+}
