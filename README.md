@@ -34,4 +34,6 @@ Switch v8 and v9 output are also available. For BOTW, choose the platform you're
 
 Windows x64, .NET Framework 4.8, and the Visual C++ 2015–2022 x64 runtime. To build from source, [prepare the dependencies](BUILDING.md), then run `build.bat` or open `BFSKA-Creator.sln` in Visual Studio.
 
-This tool is an exporter, not a retargeter. Start with an armature that uses the target skeleton's bone names and local transforms. The FBX reader supports one animation layer and local XYZ Euler rotations; bake unsupported pivots, rotation orders, or interpolation before exporting.
+This tool is an exporter, not a retargeter. Start with an armature that uses the target skeleton's bone names and local transforms. The FBX reader supports one animation layer and local XYZ Euler rotations; bake unsupported pivots or rotation orders before exporting.
+
+Weighted curves are fitted against the FBX SDK's evaluated motion without wrapping full turns. Stepped keys hold their value with a short subframe transition at the jump, since BFSKA transform curves are continuous.

@@ -15,10 +15,77 @@ struct Track {
     bool useFixed;
     int count() const { return useFixed ? 1 : curve ? curve->KeyGetCount() : 0; }
 };
+
+// FBX weighted handles change the time parameter. A single Hermite cubic
+// using just the endpoint slopes need not follow the SDK's evaluated curve.
+struct CurveReader {
+    FbxAnimCurve* curve;
+    double fps;
+    std::vector<Key>& keys;
+
+    double sample(double frame) const {
+        FbxTime t; t.SetSecondDouble(frame/fps);
+        return curve->Evaluate(t);
+    }
+    void append(Key key) {
+        if (keys.size() >= 65535) throw std::runtime_error("Too many keys for a BFSKA curve.");
+        keys.push_back(key);
+    }
+    void segment(Key end, int depth = 0) {
+        auto start = keys.back();
+        double h = end.time-start.time, d = end.value-start.value;
+        if (!(h > 0)) throw std::runtime_error("Invalid FBX key times.");
+        double m0 = start.outgoing*h, m1 = end.incoming*h;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (attempt) {
+                // Solve for endpoint slopes from two interior SDK samples.
+                double p = 27*(sample(start.time+h/3)-start.value)-7*d;
+                double q = 27*(sample(start.time+2*h/3)-start.value)-20*d;
+                m0 = (2*p-q)/6;
+                m1 = (p-2*q)/6;
+            }
+            bool fits = true;
+            for (double u : {0.0625,0.125,0.25,0.5,0.75,0.875,0.9375}) {
+                double expected = sample(start.time+u*h);
+                double actual = ((-2*d+m0+m1)*u+3*d-2*m0-m1)*u*u+m0*u+start.value;
+                if (!std::isfinite(actual) || !std::isfinite(expected) ||
+                    std::abs(expected-actual) > std::max(1e-6,std::abs(expected)*4e-7)) {
+                    fits = false; break;
+                }
+            }
+            if (fits) {
+                keys.back().outgoing = m0/h;
+                end.incoming = m1/h;
+                append(end);
+                return;
+            }
+        }
+        if (depth >= 16) throw std::runtime_error("Cannot fit the FBX curve within sampling precision.");
+        double mid = start.time + h/2;
+        segment({mid,sample(mid),0,0},depth+1);
+        segment(end,depth+1);
+    }
+    void step(Key end, bool next) {
+        // BFSKA transform curves are continuous. Confine the jump to a
+        // subframe interval adjacent to the boundary, including reverse holds.
+        auto& start = keys.back();
+        start.outgoing = end.incoming = 0;
+        if (start.value != end.value) {
+            double boundary = next ? start.time : end.time;
+            double gap = std::min((end.time-start.time)/2,
+                std::max(1.0/4096, std::abs(boundary)*2.4e-7));
+            append({next ? boundary+gap : boundary-gap, next ? end.value : start.value, 0, 0});
+        }
+        append(end);
+    }
+};
 struct Context {
     FbxManager* manager = nullptr;
     FbxScene* scene = nullptr;
     std::vector<Bone> bones;
+    std::vector<Key> prepared;
+    int preparedStack = -1, preparedBone = -1, preparedChannel = -1;
+    bool nullRig = false;
     double fps = 30;
     std::string error;
     ~Context() { if (manager) manager->Destroy(); }
@@ -105,6 +172,37 @@ struct Context {
         }
         return {node->LclRotation.GetCurve(layer, axes[c-3], false)};
     }
+    void prepare(int s, int b, int channel) {
+        prepared.clear();
+        preparedStack = -1;
+        auto source = track(s,b,channel);
+        if (!source.count()) return;
+        if (source.useFixed) prepared.push_back(source.fixed);
+        else {
+            auto curve = source.curve;
+            int first = 0, last = source.count()-1;
+            // Max also writes setup keys on animated helpers. Discard the
+            // preroll only when a key exists at the take boundary itself.
+            if (nullRig) {
+                auto span = stack(s)->GetLocalTimeSpan();
+                int i = 0;
+                while (i < last && curve->KeyGetTime(i) < span.GetStart()) ++i;
+                if (span.GetStop() > span.GetStart() && curve->KeyGetTime(i) == span.GetStart()) first = i;
+            }
+            CurveReader reader{curve,fps,prepared};
+            if (first == last) {
+                reader.append({constantFrame(s,curve->KeyGetTime(first)),curve->KeyGetValue(first),0,0});
+            } else for (int i = first; i <= last; ++i) {
+                Key key{curve->KeyGetTime(i).GetSecondDouble()*fps,curve->KeyGetValue(i),
+                    curve->KeyGetLeftDerivative(i)/fps,curve->KeyGetRightDerivative(i)/fps};
+                if (i == first) reader.append(key);
+                else if (curve->KeyGetInterpolation(i-1) == FbxAnimCurveDef::eInterpolationConstant)
+                    reader.step(key,curve->KeyGetConstantMode(i-1) == FbxAnimCurveDef::eConstantNext);
+                else reader.segment(key);
+            }
+        }
+        preparedStack = s; preparedBone = b; preparedChannel = channel;
+    }
 };
 static thread_local std::string openError;
 #define API extern "C" __declspec(dllexport)
@@ -125,7 +223,8 @@ API Context* bc_open(const char* path) {
         if (!std::isfinite(c->fps) || c->fps <= 0) throw std::runtime_error("The FBX has no valid frame rate.");
         auto root = c->scene->GetRootNode();
         c->collect(root, -1);
-        if (c->bones.empty())
+        c->nullRig = c->bones.empty();
+        if (c->nullRig)
             for (int i = 0; i < root->GetChildCount(); ++i) c->collectNulls(root->GetChild(i), -1);
         if (c->bones.empty()) throw std::runtime_error("No skeleton bones or animated nulls found in this FBX.");
         return c.release();
@@ -146,35 +245,19 @@ API const char* bc_stack_name(Context* c, int s) { return c->stack(s)->GetName()
 API double bc_stack_frames(Context* c, int s) { return c->stack(s)->GetLocalTimeSpan().GetDuration().GetSecondDouble() * c->fps; }
 API const char* bc_error(Context* c) { return c->error.c_str(); }
 API int bc_key_count(Context* c, int s, int b, int channel) {
-    try { return c->track(s,b,channel).count(); }
+    try {
+        c->prepare(s,b,channel);
+        return static_cast<int>(c->prepared.size());
+    }
     catch (const std::exception& e) { c->error = e.what(); return -1; }
 }
 API int bc_read_keys(Context* c, int s, int b, int channel, Key* keys, int capacity) {
     try {
-        auto track = c->track(s,b,channel);
-        int n = track.count();
+        if (s != c->preparedStack || b != c->preparedBone || channel != c->preparedChannel)
+            c->prepare(s,b,channel);
+        int n = static_cast<int>(c->prepared.size());
         if (!n || !keys || capacity < n) throw std::runtime_error("Invalid curve buffer.");
-        if (track.useFixed) { keys[0] = track.fixed; return 1; }
-        auto curve = track.curve;
-        if (n == 1) {
-            keys[0] = {c->constantFrame(s,curve->KeyGetTime(0)), curve->KeyGetValue(0), 0, 0};
-            return 1;
-        }
-        for (int i = 0; i < n; ++i) {
-            keys[i] = {curve->KeyGetTime(i).GetSecondDouble()*c->fps, curve->KeyGetValue(i),
-                curve->KeyGetLeftDerivative(i)/c->fps, curve->KeyGetRightDerivative(i)/c->fps};
-        }
-        for (int i = 0; i+1 < n; ++i) {
-            auto a = keys[i]; auto z = keys[i+1];
-            double h = z.time-a.time, d = z.value-a.value, m0 = a.outgoing*h, m1 = z.incoming*h;
-            for (double u : {0.125,0.25,0.5,0.75,0.875}) {
-                FbxTime t; t.SetSecondDouble((a.time+u*h)/c->fps);
-                double expected = curve->Evaluate(t);
-                double actual = ((-2*d+m0+m1)*u+3*d-2*m0-m1)*u*u+m0*u+a.value;
-                if (std::abs(expected-actual) > std::max(1e-5,std::abs(expected)*2e-6))
-                    throw std::runtime_error("Weighted or stepped source curve: bake this animation in Blender first.");
-            }
-        }
+        std::copy(c->prepared.begin(),c->prepared.end(),keys);
         return n;
     } catch (const std::exception& e) { c->error = e.what(); return -1; }
 }

@@ -134,6 +134,23 @@ The following sections document earlier builds.
 The first build was tested on Windows x64 using the native Autodesk FBX SDK
 2020.3.7 reader and the bundled BFRES writer.
 
+## FBX interpolation regression checks
+
+Use a single-layer, 30 FPS take spanning frames 0 through 59 with animated nulls.
+Set two Z rotation keys 720 degrees apart with flat weighted handles. Include an
+animated helper with a setup key at -1 and keys on frames 0 through 59. Check
+that frame 0 stays at the take start and the exported rotation retains both turns.
+Repeat with a densely keyed rotation, unequal handle weights, and both FBX
+constant modes (standard and next).
+
+For each variant, evaluate the source via the FBX SDK at 1/32-frame intervals.
+Use local Euler values, not decomposed matrices, for animated rotations. Write
+a tab-separated reference with a header and columns for bone name, channel
+(rotation 3-5, translation 6-8), frame and value to `<take>.reference.tsv`.
+Run `"BFSKA Creator.exe" --export input.fbx output --all - references` with a
+separate output and reference directory per variant. Check the report against
+the expected channel count times 1,889 samples, not just the process exit code.
+
 ## Automated Checks
 
 - 11,851 synthetic assertions covering constant, linear and cubic reduction,
