@@ -8,6 +8,13 @@
 
 struct Key { double time, value, incoming, outgoing; };
 struct Bone { FbxNode* node; int parent; };
+static const char* axes[] = { FBXSDK_CURVENODE_COMPONENT_X, FBXSDK_CURVENODE_COMPONENT_Y, FBXSDK_CURVENODE_COMPONENT_Z };
+struct Track {
+    FbxAnimCurve* curve;
+    Key fixed;
+    bool useFixed;
+    int count() const { return useFixed ? 1 : curve ? curve->KeyGetCount() : 0; }
+};
 struct Context {
     FbxManager* manager = nullptr;
     FbxScene* scene = nullptr;
@@ -23,32 +30,80 @@ struct Context {
         }
         for (int i = 0; i < node->GetChildCount(); ++i) collect(node->GetChild(i), parent);
     }
+    bool hasKeys(FbxNode* node) {
+        for (int s = 0; s < scene->GetSrcObjectCount<FbxAnimStack>(); ++s) {
+            auto st = stack(s);
+            for (int i = 0; i < st->GetMemberCount<FbxAnimLayer>(); ++i) {
+                auto layer = st->GetMember<FbxAnimLayer>(i);
+                for (auto prop : {node->LclTranslation, node->LclRotation, node->LclScaling})
+                    for (auto axis : axes) {
+                        auto c = prop.GetCurve(layer, axis, false);
+                        if (c && c->KeyGetCount()) return true;
+                    }
+            }
+        }
+        return false;
+    }
+    // Animation-only Max exports can represent the whole rig as nulls.
+    // Retain unkeyed parents, but prune unrelated helper branches.
+    void collectNulls(FbxNode* node, int parent) {
+        auto attr = node->GetNodeAttribute();
+        if (attr && attr->GetAttributeType() != FbxNodeAttribute::eNull) return;
+        int index = static_cast<int>(bones.size());
+        bones.push_back({node, parent});
+        for (int i = 0; i < node->GetChildCount(); ++i) collectNulls(node->GetChild(i), index);
+        if (bones.size() == index + 1 && !hasKeys(node)) bones.pop_back();
+    }
     FbxAnimStack* stack(int index) {
         if (index < 0 || index >= scene->GetSrcObjectCount<FbxAnimStack>())
             throw std::runtime_error("Invalid animation index.");
         return scene->GetSrcObject<FbxAnimStack>(index);
     }
-    FbxAnimCurve* curve(int s, int b, int c) {
+    // A single key has the same value throughout the take. Max can put
+    // these setup keys at -1, which must not delay the whole animation.
+    double constantFrame(int s, FbxTime time) {
+        auto span = stack(s)->GetLocalTimeSpan();
+        if (span.GetStop() > span.GetStart()) {
+            if (time < span.GetStart()) time = span.GetStart();
+            if (time > span.GetStop()) time = span.GetStop();
+        }
+        return time.GetSecondDouble()*fps;
+    }
+    Track track(int s, int b, int c) {
         auto st = stack(s);
         if (st->GetMemberCount<FbxAnimLayer>() != 1)
-            throw std::runtime_error("Bake multiple animation layers in Blender before exporting.");
+            throw std::runtime_error("Bake the animation into a single layer before exporting.");
         if (b < 0 || b >= static_cast<int>(bones.size()) || c < 0 || c > 8)
             throw std::runtime_error("Invalid bone or channel.");
         auto node = bones[b].node;
+        auto layer = st->GetMember<FbxAnimLayer>(0);
+        if (c < 3) return {node->LclScaling.GetCurve(layer, axes[c], false)};
+        if (c >= 6) return {node->LclTranslation.GetCurve(layer, axes[c-6], false)};
         if (c >= 3 && c < 6) {
             EFbxRotationOrder order;
             node->GetRotationOrder(FbxNode::eSourcePivot, order);
             auto pre = node->GetPreRotation(FbxNode::eSourcePivot);
             auto post = node->GetPostRotation(FbxNode::eSourcePivot);
             if (order != eEulerXYZ || std::abs(pre[0])+std::abs(pre[1])+std::abs(pre[2])+
-                std::abs(post[0])+std::abs(post[1])+std::abs(post[2]) > 1e-6)
-                throw std::runtime_error("This armature uses rotation pivots or a non-XYZ rotation order. Bake to local XYZ Euler transforms first.");
+                std::abs(post[0])+std::abs(post[1])+std::abs(post[2]) > 1e-6) {
+                // Evaluate static pre/post rotations in the active take. Never
+                // decompose animated Euler curves: doing so can drop full turns.
+                FbxAnimCurve* keyed = nullptr;
+                for (auto axis : axes) {
+                    auto curve = node->LclRotation.GetCurve(layer, axis, false);
+                    if (!curve || !curve->KeyGetCount()) continue;
+                    if (curve->KeyGetCount() > 1)
+                        throw std::runtime_error("Bake animated rotation pivots or non-XYZ rotations to local XYZ Euler transforms first.");
+                    keyed = curve;
+                }
+                if (!keyed) return {};
+                if (scene->GetCurrentAnimationStack() != st) scene->SetCurrentAnimationStack(st);
+                auto time = keyed->KeyGetTime(0);
+                auto xyz = node->EvaluateLocalTransform(time).GetR();
+                return {nullptr, {constantFrame(s,time), xyz[c-3], 0, 0}, true};
+            }
         }
-        const char* axes[] = { FBXSDK_CURVENODE_COMPONENT_X, FBXSDK_CURVENODE_COMPONENT_Y, FBXSDK_CURVENODE_COMPONENT_Z };
-        auto layer = st->GetMember<FbxAnimLayer>(0);
-        if (c < 3) return node->LclScaling.GetCurve(layer, axes[c], false);
-        if (c < 6) return node->LclRotation.GetCurve(layer, axes[c-3], false);
-        return node->LclTranslation.GetCurve(layer, axes[c-6], false);
+        return {node->LclRotation.GetCurve(layer, axes[c-3], false)};
     }
 };
 static thread_local std::string openError;
@@ -68,8 +123,11 @@ API Context* bc_open(const char* path) {
         auto& settings = c->scene->GetGlobalSettings();
         c->fps = settings.GetTimeMode() == FbxTime::eCustom ? settings.GetCustomFrameRate() : FbxTime::GetFrameRate(settings.GetTimeMode());
         if (!std::isfinite(c->fps) || c->fps <= 0) throw std::runtime_error("The FBX has no valid frame rate.");
-        c->collect(c->scene->GetRootNode(), -1);
-        if (c->bones.empty()) throw std::runtime_error("No skeleton bones found in this FBX.");
+        auto root = c->scene->GetRootNode();
+        c->collect(root, -1);
+        if (c->bones.empty())
+            for (int i = 0; i < root->GetChildCount(); ++i) c->collectNulls(root->GetChild(i), -1);
+        if (c->bones.empty()) throw std::runtime_error("No skeleton bones or animated nulls found in this FBX.");
         return c.release();
     } catch (const std::exception& e) { openError = e.what(); return nullptr; }
 }
@@ -88,14 +146,20 @@ API const char* bc_stack_name(Context* c, int s) { return c->stack(s)->GetName()
 API double bc_stack_frames(Context* c, int s) { return c->stack(s)->GetLocalTimeSpan().GetDuration().GetSecondDouble() * c->fps; }
 API const char* bc_error(Context* c) { return c->error.c_str(); }
 API int bc_key_count(Context* c, int s, int b, int channel) {
-    try { auto curve = c->curve(s,b,channel); return curve ? curve->KeyGetCount() : 0; }
+    try { return c->track(s,b,channel).count(); }
     catch (const std::exception& e) { c->error = e.what(); return -1; }
 }
 API int bc_read_keys(Context* c, int s, int b, int channel, Key* keys, int capacity) {
     try {
-        auto curve = c->curve(s,b,channel);
-        if (!curve || capacity < curve->KeyGetCount()) throw std::runtime_error("Invalid curve buffer.");
-        int n = curve->KeyGetCount();
+        auto track = c->track(s,b,channel);
+        int n = track.count();
+        if (!n || !keys || capacity < n) throw std::runtime_error("Invalid curve buffer.");
+        if (track.useFixed) { keys[0] = track.fixed; return 1; }
+        auto curve = track.curve;
+        if (n == 1) {
+            keys[0] = {c->constantFrame(s,curve->KeyGetTime(0)), curve->KeyGetValue(0), 0, 0};
+            return 1;
+        }
         for (int i = 0; i < n; ++i) {
             keys[i] = {curve->KeyGetTime(i).GetSecondDouble()*c->fps, curve->KeyGetValue(i),
                 curve->KeyGetLeftDerivative(i)/c->fps, curve->KeyGetRightDerivative(i)/c->fps};
