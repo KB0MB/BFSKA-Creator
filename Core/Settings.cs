@@ -11,6 +11,7 @@ namespace BfskaCreator.Core
         public string ReferencePath = "";
         public int Version = 10;
         public bool Clean = true;
+        public bool SkeletonAware = true;
         public bool ExportScale;
         public bool Reverse;
         public bool Loop;

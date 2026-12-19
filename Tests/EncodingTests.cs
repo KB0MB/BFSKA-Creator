@@ -116,6 +116,41 @@ namespace BfskaCreator.Tests
                 check(saved.Loop&&saved.FrameCount==39,"optimized export preserves loop and duration");
                 check(result.ExportKeys==saved.BoneAnims.Single().Curves.Sum(c=>c.Frames.Length),"reported keys reflect stored representation");
             }
+            TestSkeletonCompression(directory,check);
+        }
+
+        static void TestSkeletonCompression(string directory,Action<bool,string> check)
+        {
+            var data=new AnimationData{Name="Chain",End=1,Bones=new List<Core.Bone>()};
+            // Three individually small bends add up to a large fingertip error
+            // halfway between frames. The leaf's rotation can still be simplified.
+            for(int i=0;i<5;i++){
+                var bone=new Core.Bone{Name="Joint"+i,Parent=i-1};
+                data.Bones.Add(bone);
+                if(i==4)bone.RestTransform[3]=1;
+                var source=new List<Key>{new Key{Time=0,Out=.0232},new Key{Time=1,In=-.0232}};
+                data.Channels.Add(new Channel{Bone=bone.Name,Index=5,SourceKeys=source,
+                    Keys=CurveFitter.Fit(source,.003,CancellationToken.None),ReductionTolerance=.003});
+            }
+            var settings=new Settings();
+            check(settings.SkeletonAware,"new settings enable skeleton-aware compression");
+            check(Newtonsoft.Json.JsonConvert.DeserializeObject<Settings>("{}").SkeletonAware,"older settings inherit the new default");
+            var disabled=new Settings{SkeletonAware=false}.Copy();
+            check(!disabled.SkeletonAware,"explicit opt-out survives settings round trip");
+            check(BfskaWriter.Build(data,disabled).BoneAnims.All(b=>b.Curves.Count==1),"explicit opt-out uses normal cleanup");
+            var compact=BfskaWriter.Build(data,settings);
+            check(compact.BoneAnims.Take(4).All(b=>b.Curves.Count==1),"rollback protects a distant joint between frames");
+            check(compact.BoneAnims.Last().Curves.Count==0,"leaf can use its base rotation");
+            foreach(int version in new[]{4,5,8,9,10}){
+                settings.Version=version;
+                var result=BfskaWriter.Export(data,settings,directory,CancellationToken.None);
+                check(result.ExportKeys==8,"adaptive round trip "+version);
+            }
+            settings.Clean=false;
+            check(BfskaWriter.Build(data,settings).BoneAnims.All(b=>b.Curves.Count==1),"disabled cleaning bypasses adaptive fitting");
+            settings.Clean=true;
+            data.Channels.Add(new Channel{Bone="Joint1",Index=0,Keys=new List<Key>{new Key{Value=2}}});
+            check(BfskaWriter.Build(data,settings).BoneAnims.Last().Curves.Count==1,"preserve standard fitting on scaled rigs");
         }
     }
 }

@@ -21,6 +21,7 @@ namespace BfskaCreator.Core
     {
         public string Name { get; set; }
         public int Parent { get; set; }
+        internal readonly double[] RestTransform=new double[6];
         public override string ToString() { return Name; }
     }
     public sealed class Clip
@@ -28,6 +29,7 @@ namespace BfskaCreator.Core
         public int Index { get; set; }
         public string Name { get; set; }
         public double Frames { get; set; }
+        public int? FrameLimit { get; set; }
         public string Source { get; set; }
         public bool Loop { get; set; }
     }
@@ -39,5 +41,34 @@ namespace BfskaCreator.Core
         public List<Bone> Bones;
         public int SourceKeys;
         public int KeyCount { get { return Channels.Sum(c => c.Keys.Count); } }
+
+        // Work in export-relative time so even a fractional FBX start gives
+        // the requested integer end frame. Trim before reversing or fitting.
+        internal void TrimEnd(int frame)
+        {
+            if(frame<0)throw new ArgumentOutOfRangeException(nameof(frame));
+            foreach(var channel in Channels){
+                var keys=channel.Keys;
+                foreach(var key in keys)key.Time-=Start;
+                int i=keys.FindIndex(k=>(float)k.Time>=frame);
+                if(i<0)continue;
+                var end=keys[i];
+                if(i==0){
+                    // The first key is held before the channel starts.
+                    end.In=0;
+                }else if((float)end.Time!=frame){
+                    var left=keys[i-1];
+                    double h=end.Time-left.Time,u=(frame-left.Time)/h;
+                    var p=CurveFitter.Polynomial(left,end);
+                    end.Value=CurveFitter.At(p,u);
+                    end.In=(p[1]+2*p[2]*u+3*p[3]*u*u)/h;
+                }
+                end.Time=frame;
+                end.Out=0;
+                keys.RemoveRange(i+1,keys.Count-i-1);
+            }
+            Start=0;
+            End=frame;
+        }
     }
 }

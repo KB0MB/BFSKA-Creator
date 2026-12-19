@@ -198,6 +198,13 @@ struct Context {
                 if (i == first) reader.append(key);
                 else if (curve->KeyGetInterpolation(i-1) == FbxAnimCurveDef::eInterpolationConstant)
                     reader.step(key,curve->KeyGetConstantMode(i-1) == FbxAnimCurveDef::eConstantNext);
+                else if (curve->KeyGetInterpolation(i-1) == FbxAnimCurveDef::eInterpolationLinear) {
+                    // Re-sampling a straight segment near zero can amplify SDK float noise.
+                    auto& start = prepared.back();
+                    if (!(key.time > start.time)) throw std::runtime_error("Invalid FBX key times.");
+                    start.outgoing = key.incoming = (key.value-start.value)/(key.time-start.time);
+                    reader.append(key);
+                }
                 else reader.segment(key);
             }
         }

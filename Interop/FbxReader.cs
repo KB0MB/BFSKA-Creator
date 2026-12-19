@@ -48,7 +48,12 @@ namespace BfskaCreator.Interop
             if(context==IntPtr.Zero) throw new InvalidDataException(Utf8(bc_open_error()));
             try {
                 Fps=bc_fps(context);
-                for(int i=0;i<bc_bone_count(context);i++) Bones.Add(new Bone{Name=Utf8(bc_bone_name(context,i)),Parent=bc_bone_parent(context,i)});
+                for(int i=0;i<bc_bone_count(context);i++){
+                    var bone=new Bone{Name=Utf8(bc_bone_name(context,i)),Parent=bc_bone_parent(context,i)};
+                    // Excluded or unkeyed joints still transmit motion to their children.
+                    for(int j=0;j<6;j++)bone.RestTransform[j]=bc_base_value(context,i,j+3);
+                    Bones.Add(bone);
+                }
                 if(Bones.Select(b=>b.Name).Distinct(StringComparer.Ordinal).Count()!=Bones.Count)
                     throw new InvalidDataException("Duplicate bone names in FBX; rename them before exporting.");
                 for(int i=0;i<bc_stack_count(context);i++) {
@@ -92,6 +97,7 @@ namespace BfskaCreator.Interop
                     result.Channels.Add(new Channel{Bone=group.Key.Bone,Index=channel,Keys=new List<Key>{new Key{Time=result.Start,Value=value}}});
                 }
             }
+            if(clip.FrameLimit.HasValue)result.TrimEnd(clip.FrameLimit.Value);
             result.SourceKeys=result.KeyCount;
             foreach(var channel in result.Channels) {
                 if(settings.Reverse) channel.Keys=channel.Keys.AsEnumerable().Reverse().Select(k=>new Key{Time=result.Start+result.End-k.Time,Value=k.Value,In=-k.Out,Out=-k.In}).ToList();

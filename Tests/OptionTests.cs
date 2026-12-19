@@ -18,6 +18,15 @@ namespace BfskaCreator.Tests
             int i=0;while(keys[i+1].Time<time)i++;
             return CurveFitter.At(CurveFitter.Polynomial(keys[i],keys[i+1]),(time-keys[i].Time)/(keys[i+1].Time-keys[i].Time));
         }
+        internal static double SampleTolerance(ExportResult result,string bone,int channel,double expected)
+        {
+            double tolerance=channel<3?.000011:channel<6?.00401:.000111;
+            if(result.AdaptiveLimits.TryGetValue((bone,channel),out double degrees)){
+                if(channel<3||channel>=6||!(degrees>0&&degrees<=.03))throw new Exception("Invalid adaptive limit.");
+                tolerance=degrees+.00101;
+            }
+            return tolerance+Math.Abs(expected)*2e-6;
+        }
         public static int Run(string fbx,string directory)
         {
             Directory.CreateDirectory(directory);long count=0;var lines=new List<string>();
@@ -29,30 +38,43 @@ namespace BfskaCreator.Tests
                     new Settings{Reverse=true,ExportScale=true},
                     new Settings{TranslationScale=.01,Loop=true},
                     new Settings{ExcludedBones=new HashSet<string>{excluded}},
-                    new Settings{ExcludedTranslations=new HashSet<string>(reader.Bones.Select(b=>b.Name))}
+                    new Settings{ExcludedTranslations=new HashSet<string>(reader.Bones.Select(b=>b.Name))},
+                    new Settings{ExportScale=true},
+                    new Settings{ExportScale=true,Reverse=true,Clean=false},
+                    new Settings{ExportScale=true}
                 };
                 for(int test=0;test<cases.Length;test++){
+                    if(test>=5)clip.FrameLimit=test==7?0:Math.Max(0,(int)Math.Floor(clip.Frames+1e-6)-1);
                     var settings=cases[test];var graph=reader.Read(clip,settings,CancellationToken.None);graph.Name="Option-"+test;
                     var result=BfskaWriter.Export(graph,settings,directory,CancellationToken.None);
                     var anim=new SkeletalAnim();anim.Import(result.Path);
+                    if(clip.FrameLimit.HasValue&&(anim.FrameCount!=clip.FrameLimit.Value||
+                        anim.BoneAnims.SelectMany(b=>b.Curves).Any(c=>c.Frames.Any(f=>f<0||f>anim.FrameCount))))
+                        throw new Exception("Trimmed animation has incorrect duration or out-of-range keys.");
                     foreach(var c in graph.Channels){
                         var source=baseline.Channels.Single(x=>x.Bone==c.Bone&&x.Index==c.Index);
                         var bone=anim.BoneAnims.Single(b=>b.Name==c.Bone);
                         for(int i=0;i<=256;i++){
                             double time=graph.Start+(graph.End-graph.Start)*i/256;
                             double original=settings.Reverse?graph.Start+graph.End-time:time;
+                            if(clip.FrameLimit.HasValue)original+=baseline.Start;
                             double expected=Evaluate(source.Keys,original)*(c.Index>=6?settings.TranslationScale:1);
                             double actual=BfskaWriter.Evaluate(bone,c.Index,time-graph.Start);
                             if(c.Index>=3&&c.Index<6)actual*=180/Math.PI;
-                            double tolerance=(c.Index<3?.000011:c.Index<6?.00401:.000111)+Math.Abs(expected)*2e-6;
-                            if(Math.Abs(actual-expected)>tolerance)throw new Exception("Option "+test+" mismatch "+c.Bone+" channel "+c.Index+" at "+time);
+                            double tolerance=SampleTolerance(result,c.Bone,c.Index,expected);
+                            if(!(Math.Abs(actual-expected)<=tolerance))throw new Exception("Option "+test+" mismatch "+c.Bone+" channel "+c.Index+" at "+time);
                             count++;
                         }
                     }
                     if(test==3&&anim.BoneAnims.Any(b=>b.Name==excluded))throw new Exception("Bone exclusion failed.");
                     if(test==4&&anim.BoneAnims.Any(b=>(b.FlagsBase&BoneAnimFlagsBase.Translate)!=0||b.Curves.Any(c=>c.AnimDataOffset>=16&&c.AnimDataOffset<=24)))
                         throw new Exception("Translation exclusion failed.");
-                    lines.Add("PASS option "+test+": "+result.Bytes+" bytes");
+                    lines.Add("PASS option "+test+": "+result.Bytes+" bytes, end frame "+anim.FrameCount);
+                }
+                if(clip.FrameLimit.HasValue){
+                    clip.FrameLimit=null;
+                    var restored=reader.Read(clip,new Settings{Clean=false,ExportScale=true},CancellationToken.None);
+                    if(restored.End!=baseline.End||restored.KeyCount!=baseline.KeyCount)throw new Exception("Original take was not restored.");
                 }
             }
             lines.Add("PASS "+count+" real-FBX option comparisons.");

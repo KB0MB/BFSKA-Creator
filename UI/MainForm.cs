@@ -22,6 +22,7 @@ namespace BfskaCreator.UI
         readonly Label fileLabel=Theme.Label("No FBX loaded"),details=Theme.Label("0 animations",true),status=Theme.Label("Ready",true);
         readonly TextBox search=Theme.TextBox(),output=Theme.TextBox();
         readonly CheckBox clean=Theme.Check("Clean curves"),scale=Theme.Check("Export scale"),reverse=Theme.Check("Reverse");
+        readonly CheckBox adaptive=Theme.Check("Skeleton-aware compression");
         readonly ProgressMeter progress=new ProgressMeter{Dock=DockStyle.Fill,Height=5,Style=ProgressBarStyle.Continuous,Margin=new Padding(0,6,0,6)};
         readonly Button open,options,exportSelected,exportAll,cancel,bones,translations,rename,remove,browse;
         readonly ToolTip tips=new ToolTip();
@@ -53,10 +54,10 @@ namespace BfskaCreator.UI
             Theme.Grid(grid);
             grid.ReadOnly=false;grid.AllowUserToResizeColumns=false;grid.AllowUserToOrderColumns=false;grid.AllowDrop=false;
             grid.Columns.Add(new DataGridViewTextBoxColumn{Name="Name",HeaderText="Export name",FillWeight=75,ReadOnly=true,SortMode=DataGridViewColumnSortMode.NotSortable});
-            grid.Columns.Add(new DataGridViewTextBoxColumn{Name="Frames",HeaderText="Frames",FillWeight=15,MinimumWidth=80,ReadOnly=true,SortMode=DataGridViewColumnSortMode.NotSortable});
+            grid.Columns.Add(new DataGridViewTextBoxColumn{Name="Frames",HeaderText="Frames",FillWeight=15,MinimumWidth=80,SortMode=DataGridViewColumnSortMode.NotSortable});
             grid.Columns.Add(new DataGridViewCheckBoxColumn{Name="Loop",HeaderText="Loop",FillWeight=10,MinimumWidth=80,SortMode=DataGridViewColumnSortMode.NotSortable});
             layout.Controls.Add(grid,0,3);
-            var toggles=Theme.Flow();foreach(var checkbox in new[]{clean,scale,reverse})toggles.Controls.Add(checkbox);layout.Controls.Add(toggles,0,4);
+            var toggles=Theme.Flow();foreach(var checkbox in new[]{clean,adaptive,scale,reverse})toggles.Controls.Add(checkbox);layout.Controls.Add(toggles,0,4);
             var filterRow=Theme.Flow();bones=Theme.Button("Excluded Bones",()=>FilterBones(false));translations=Theme.Button("Excluded Translations",()=>FilterBones(true));
             filterRow.Controls.Add(bones);filterRow.Controls.Add(translations);
             var logButton=Theme.Button("Export Log",ShowLog);filterRow.Controls.Add(logButton);layout.Controls.Add(filterRow,0,5);
@@ -69,6 +70,9 @@ namespace BfskaCreator.UI
             exports.Controls.Add(cancel,1,0);layout.Controls.Add(exports,0,7);
             var footer=Theme.Table(2,-75,-25);footer.Controls.Add(status,0,0);footer.Controls.Add(progress,1,0);layout.Controls.Add(footer,0,8);
             clean.Checked=settings.Clean;scale.Checked=settings.ExportScale;reverse.Checked=settings.Reverse;output.Text=settings.OutputDirectory;
+            adaptive.Checked=settings.SkeletonAware;
+            clean.CheckedChanged+=(s,e)=>adaptive.Enabled=clean.Checked&&!busy;
+            tips.SetToolTip(adaptive,"Allow up to 10x the rotation tolerance (maximum 0.03 degrees) on shorter chains. Check joint positions against normal cleanup every quarter frame.");
             tips.SetToolTip(clean,"Fit cubic curves within the error limits in Settings. Constant channels become base values.");
             tips.SetToolTip(scale,"Include animated scale channels. Leave off to use the target skeleton's scale.");
             tips.SetToolTip(reverse,"Reverse time and tangent direction for this export.");
@@ -76,7 +80,22 @@ namespace BfskaCreator.UI
             search.TextChanged+=(s,e)=>RefreshList();
             grid.SelectionChanged+=(s,e)=>UpdateEnabled();
             grid.CellDoubleClick+=(s,e)=>{if(e.RowIndex>=0&&e.ColumnIndex==0)Rename();};
-            grid.CurrentCellDirtyStateChanged+=(s,e)=>{if(grid.IsCurrentCellDirty)grid.CommitEdit(DataGridViewDataErrorContexts.Commit);};
+            grid.CurrentCellDirtyStateChanged+=(s,e)=>{
+                if(grid.IsCurrentCellDirty&&grid.CurrentCell is DataGridViewCheckBoxCell)grid.CommitEdit(DataGridViewDataErrorContexts.Commit);
+            };
+            grid.CellValidating+=(s,e)=>{
+                if(e.RowIndex<0||e.ColumnIndex!=grid.Columns["Frames"].Index||!grid.IsCurrentCellInEditMode)return;
+                e.Cancel=!ValidateFrames(grid.Rows[e.RowIndex].Cells[e.ColumnIndex],e.FormattedValue);
+            };
+            grid.CellEndEdit+=(s,e)=>{
+                if(e.RowIndex<0||e.ColumnIndex!=grid.Columns["Frames"].Index)return;
+                var row=grid.Rows[e.RowIndex];
+                if(!(row.Tag is Clip clip))return;
+                var cell=row.Cells[e.ColumnIndex];
+                if(cell.ErrorText.Length>0){cell.ErrorText="";status.Text="Ready";}
+                if(TryFrameLimit(clip,cell.Value,out int? limit))clip.FrameLimit=limit;
+                ShowFrames(row,clip);
+            };
             grid.CellValueChanged+=(s,e)=>{
                 if(e.RowIndex>=0&&e.ColumnIndex==grid.Columns["Loop"].Index&&grid.Rows[e.RowIndex].Tag is Clip clip)
                     clip.Loop=Convert.ToBoolean(grid.Rows[e.RowIndex].Cells[e.ColumnIndex].Value);
@@ -88,8 +107,13 @@ namespace BfskaCreator.UI
             KeyDown+=async(s,e)=>{
                 if(busy)return;
                 if(e.Control&&e.KeyCode==Keys.O){e.SuppressKeyPress=true;await OpenDialog();}
-                else if(grid.ContainsFocus&&e.KeyCode==Keys.F2){e.SuppressKeyPress=true;Rename();}
-                else if(grid.ContainsFocus&&e.KeyCode==Keys.Delete){e.SuppressKeyPress=true;Remove();}
+                else if(grid.ContainsFocus&&e.KeyCode==Keys.F2&&grid.CurrentCell?.OwningColumn.Name!="Frames"){e.SuppressKeyPress=true;Rename();}
+                else if(grid.ContainsFocus&&!grid.IsCurrentCellInEditMode&&e.KeyCode==Keys.Delete){
+                    e.SuppressKeyPress=true;
+                    if(grid.CurrentCell?.OwningColumn.Name=="Frames"&&grid.CurrentRow.Tag is Clip clip){
+                        clip.FrameLimit=null;ShowFrames(grid.CurrentRow,clip);
+                    }else Remove();
+                }
                 else if(e.Control&&e.KeyCode==Keys.E){e.SuppressKeyPress=true;await Export(false,true);}
             };
             DragEnter+=(s,e)=>{if(!busy&&e.Data.GetDataPresent(DataFormats.FileDrop))e.Effect=DragDropEffects.Copy;};
@@ -103,6 +127,7 @@ namespace BfskaCreator.UI
         void Snapshot()
         {
             settings.Clean=clean.Checked;settings.ExportScale=scale.Checked;settings.Reverse=reverse.Checked;
+            settings.SkeletonAware=adaptive.Checked;
             settings.OutputDirectory=output.Text.Trim();
         }
         void SaveSettings()
@@ -118,6 +143,7 @@ namespace BfskaCreator.UI
             bool loaded=reader!=null;int selected=grid.SelectedRows.Count;
             open.Enabled=options.Enabled=search.Enabled=output.Enabled=browse.Enabled=!busy;
             foreach(var c in new[]{clean,scale,reverse})c.Enabled=!busy;
+            adaptive.Enabled=clean.Checked&&!busy;
             bones.Enabled=translations.Enabled=loaded&&!busy;
             rename.Enabled=loaded&&!busy&&selected==1;remove.Enabled=loaded&&!busy&&selected>0;
             exportAll.Enabled=loaded&&!busy&&clips.Count>0;exportSelected.Enabled=loaded&&!busy&&selected>0;
@@ -128,12 +154,44 @@ namespace BfskaCreator.UI
             busy=value;progress.Style=value?ProgressBarStyle.Marquee:ProgressBarStyle.Continuous;
             if(!value)progress.Value=0;UpdateEnabled();
         }
+        bool ValidateFrames(DataGridViewCell cell,object value)
+        {
+            if(!(cell.OwningRow.Tag is Clip clip)||TryFrameLimit(clip,value,out _))return true;
+            cell.ErrorText="Enter a whole frame from 0 to "+Math.Floor(clip.Frames+1e-6)+", or clear to reset.";
+            status.Text=cell.ErrorText;
+            return false;
+        }
+        internal bool CommitGridEdit()
+        {
+            // Ctrl+E can call EndEdit without leaving the cell, bypassing CellValidating.
+            if(grid.IsCurrentCellInEditMode&&grid.CurrentCell.OwningColumn.Name=="Frames"&&
+                !ValidateFrames(grid.CurrentCell,grid.CurrentCell.EditedFormattedValue))return false;
+            return grid.EndEdit();
+        }
+        static bool TryFrameLimit(Clip clip,object value,out int? limit)
+        {
+            limit=null;
+            string text=Convert.ToString(value).Trim();
+            if(text.Length==0||text==clip.Frames.ToString("0.###"))return true;
+            if(!int.TryParse(text,out int frame)||frame<0||frame>clip.Frames+1e-6)return false;
+            if(frame<clip.Frames-1e-6)limit=frame;
+            return true;
+        }
+        static void ShowFrames(DataGridViewRow row,Clip clip)
+        {
+            var cell=row.Cells["Frames"];
+            string original=clip.Frames.ToString("0.###");
+            cell.Value=clip.FrameLimit?.ToString()??original;
+            cell.ToolTipText="Last frame (original: "+original+"). Clear to restore the original length.";
+            cell.Style.ForeColor=clip.FrameLimit.HasValue?Color.LightSkyBlue:Theme.Text;
+        }
         void RefreshList()
         {
             var selected=new HashSet<int>(Selected().Select(c=>c.Index));
             grid.Rows.Clear();
             foreach(var clip in clips.Where(c=>c.Name.IndexOf(search.Text,StringComparison.OrdinalIgnoreCase)>=0||c.Source.IndexOf(search.Text,StringComparison.OrdinalIgnoreCase)>=0)){
-                int row=grid.Rows.Add(clip.Name,clip.Frames.ToString("0.###"),clip.Loop);grid.Rows[row].Tag=clip;
+                int row=grid.Rows.Add(clip.Name,null,clip.Loop);grid.Rows[row].Tag=clip;
+                ShowFrames(grid.Rows[row],clip);
             }
             grid.ClearSelection();
             foreach(DataGridViewRow row in grid.Rows)row.Selected=selected.Contains(((Clip)row.Tag).Index);
@@ -222,7 +280,7 @@ namespace BfskaCreator.UI
         {
             if(busy||reader==null)return;
             var targets=all?clips.ToList():Selected();if(targets.Count==0)return;
-            grid.EndEdit();
+            if(!CommitGridEdit())return;
             Snapshot();var exportSettings=settings.Copy();string directory=output.Text.Trim(),singleExportName=null;
             try{
                 exportSettings.Validate();

@@ -128,13 +128,17 @@ namespace BfskaCreator.Tests
             yield return indent+control.GetType().Name+" "+control.Text+" "+control.Bounds+" font="+control.Font.Size+" dpiFont="+control.Font.Height;
             foreach(System.Windows.Forms.Control child in control.Controls)foreach(string line in Layout(child,indent+"  "))yield return line;
         }
-        // --export source.fbx outputDir [takeName|--all] [reference.bfres] [sdkReferencesDir]
+        // --export source.fbx outputDir [takeName|--all] [reference.bfres] [sdkReferencesDir] [--no-skeleton-aware]
         public static int Export(string[] args)
         {
-            if(args.Length<3)throw new ArgumentException("--export source.fbx outputDir [takeName|--all] [reference.bfres] [sdkReferencesDir]");
+            var settings=new Settings();
+            if(args.Last()=="--no-skeleton-aware"||args.Last()=="--skeleton-aware"){
+                settings.SkeletonAware=args.Last()=="--skeleton-aware";
+                args=args.Take(args.Length-1).ToArray();
+            }
+            if(args.Length<3)throw new ArgumentException("--export source.fbx outputDir [takeName|--all] [reference.bfres] [sdkReferencesDir] [--no-skeleton-aware]");
             Directory.CreateDirectory(args[2]);
             string report=Path.Combine(args[2],"export-report.txt");
-            var settings=new Settings();
             if(args.Length>4&&args[4]!="-"){settings.ReferencePath=args[4];settings.AutoSetLoopFlags=true;settings.AutoAssignUserData=true;}
             var lines=new List<string>();
             var watch=System.Diagnostics.Stopwatch.StartNew();
@@ -150,7 +154,7 @@ namespace BfskaCreator.Tests
                         string line=clip.Name+": "+result.Bytes+" bytes, "+result.SourceKeys+" -> "+result.ExportKeys+" keys";
                         if(args.Length>5){
                             string reference=Path.Combine(args[5],clip.Name+".reference.tsv");
-                            if(File.Exists(reference))line+="; "+CheckSdk(result.Path,reference,settings)+" independent SDK samples verified";
+                            if(File.Exists(reference))line+="; "+CheckSdk(result,reference,settings)+" independent SDK samples verified";
                         }
                         lines.Add(line);
                     }catch(Exception ex){failures++;lines.Add("FAIL "+clip.Name+": "+ex);}
@@ -162,9 +166,9 @@ namespace BfskaCreator.Tests
             lines.Add("Including FBX cleanup: "+watch.Elapsed);File.WriteAllLines(report,lines);
             return failures==0?0:1;
         }
-        static long CheckSdk(string output,string tsv,Settings settings)
+        static long CheckSdk(ExportResult result,string tsv,Settings settings)
         {
-            var animation=new SkeletalAnim();animation.Import(output);var bones=animation.BoneAnims.ToDictionary(b=>b.Name);
+            var animation=new SkeletalAnim();animation.Import(result.Path);var bones=animation.BoneAnims.ToDictionary(b=>b.Name);
             long count=0;
             foreach(string line in File.ReadLines(tsv).Skip(1)){
                 string[] p=line.Split('\t');int channel=int.Parse(p[1],CultureInfo.InvariantCulture);
@@ -173,8 +177,7 @@ namespace BfskaCreator.Tests
                 double frame=double.Parse(p[2],CultureInfo.InvariantCulture),expected=double.Parse(p[3],CultureInfo.InvariantCulture);
                 double actual=BfskaWriter.Evaluate(bone,channel,frame);
                 if(channel>=3&&channel<6)actual*=180/Math.PI;
-                double tolerance=channel<3?.000011:channel<6?.00401:.000111;
-                if(Math.Abs(actual-expected)>tolerance+Math.Abs(expected)*2e-6)
+                if(!(Math.Abs(actual-expected)<=OptionTests.SampleTolerance(result,p[0],channel,expected)))
                     throw new InvalidDataException("SDK mismatch "+p[0]+" channel "+channel+" frame "+frame+": "+actual+" vs "+expected);
                 count++;
             }

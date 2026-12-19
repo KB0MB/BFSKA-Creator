@@ -13,11 +13,12 @@ namespace BfskaCreator.Core
         public string Path;
         public long Bytes;
         public int SourceKeys, ExportKeys, Bones;
+        internal Dictionary<(string Bone,int Axis),double> AdaptiveLimits;
     }
     public static class BfskaWriter
     {
         public static readonly uint[] Offsets = {4,8,12,32,36,40,16,20,24};
-        static readonly BoneAnimFlagsCurve[] Flags = {
+        internal static readonly BoneAnimFlagsCurve[] Flags = {
             BoneAnimFlagsCurve.ScaleX,BoneAnimFlagsCurve.ScaleY,BoneAnimFlagsCurve.ScaleZ,
             BoneAnimFlagsCurve.RotateX,BoneAnimFlagsCurve.RotateY,BoneAnimFlagsCurve.RotateZ,
             BoneAnimFlagsCurve.TranslateX,BoneAnimFlagsCurve.TranslateY,BoneAnimFlagsCurve.TranslateZ};
@@ -37,7 +38,7 @@ namespace BfskaCreator.Core
                 return version;
             }
         }
-        static double PackingTolerance(int c) { return c<3?.000001:c<6?Math.PI/180*.001:.00001; }
+        internal static double PackingTolerance(int c) { return c<3?.000001:c<6?Math.PI/180*.001:.00001; }
         static void Pack(AnimCurve curve,double tolerance)
         {
             float min=float.MaxValue,max=float.MinValue;
@@ -68,7 +69,7 @@ namespace BfskaCreator.Core
         {
             return Build(data,settings,reference,CancellationToken.None);
         }
-        static SkeletalAnim Build(AnimationData data,Settings settings,SkeletalAnim reference,CancellationToken token)
+        static SkeletalAnim Build(AnimationData data,Settings settings,SkeletalAnim reference,CancellationToken token,Dictionary<Channel,double> limits=null)
         {
             settings.Validate();
             if(data.Channels.Count==0 || data.End<data.Start || data.End-data.Start>int.MaxValue)
@@ -125,6 +126,8 @@ namespace BfskaCreator.Core
                     bone.FlagsTransform|=BoneAnimFlagsTransform.SegmentScaleCompensate;
                 anim.BoneAnims.Add(bone);
             }
+            if(settings.Clean&&settings.SkeletonAware)
+                SkeletonCompression.Apply(data,anim,settings,limits,token);
             anim.BindIndices=Enumerable.Repeat(ushort.MaxValue,anim.BoneAnims.Count).ToArray();
             if(string.IsNullOrWhiteSpace(settings.ReferencePath))PlayerUserData.Apply(anim,settings.AutoAssignUserData);
             else if(settings.AutoAssignUserData)PlayerUserData.CopyFrom(anim,reference);
@@ -134,13 +137,14 @@ namespace BfskaCreator.Core
         public static double Evaluate(BoneAnim bone,int channel,double time)
         {
             var curve=bone.Curves.FirstOrDefault(c=>c.AnimDataOffset==Offsets[channel]);
-            if(curve==null) {
-                var b=bone.BaseData;
-                return new double[]{b.Scale.X,b.Scale.Y,b.Scale.Z,b.Rotate.X,b.Rotate.Y,b.Rotate.Z,b.Translate.X,b.Translate.Y,b.Translate.Z}[channel];
-            }
-            return CurveEncoding.Evaluate(curve,time);
+            return curve==null?BaseValue(bone,channel):CurveEncoding.Evaluate(curve,time);
         }
-        static void Verify(AnimationData data,SkeletalAnim expected,SkeletalAnim actual,CancellationToken token)
+        internal static double BaseValue(BoneAnim bone,int channel)
+        {
+            var b=bone.BaseData;
+            return new double[]{b.Scale.X,b.Scale.Y,b.Scale.Z,b.Rotate.X,b.Rotate.Y,b.Rotate.Z,b.Translate.X,b.Translate.Y,b.Translate.Z}[channel];
+        }
+        static void Verify(AnimationData data,SkeletalAnim expected,SkeletalAnim actual,CancellationToken token,Dictionary<Channel,double> limits)
         {
             if(actual.Name!=expected.Name||actual.FrameCount!=expected.FrameCount||actual.BoneAnims.Count!=expected.BoneAnims.Count||
                 actual.Loop!=expected.Loop||actual.FlagsScale!=expected.FlagsScale||actual.FlagsRotate!=expected.FlagsRotate||
@@ -164,7 +168,8 @@ namespace BfskaCreator.Core
                 if((stored==null)!=(intended==null)||(stored!=null&&!CurveEncoding.SameStorage(intended,stored)))
                     throw new InvalidDataException("Curve encoding failed save/reload validation: "+c.Bone);
                 var original=c.SourceKeys??c.Keys;
-                double budget=PackingTolerance(c.Index)+(c.SourceKeys!=null?c.ReductionTolerance*unit:0);
+                double fit=limits.TryGetValue(c,out double adjusted)?adjusted:c.ReductionTolerance;
+                double budget=PackingTolerance(c.Index)+(c.SourceKeys!=null?fit*unit:0);
                 {
                     var source=original.Select(k=>new Key{Time=k.Time-data.Start,Value=k.Value*unit,In=k.In*unit,Out=k.Out*unit}).ToList();
                     var decodedCurve=stored??new AnimCurve{CurveType=AnimCurveType.Linear,Scale=1,
@@ -206,7 +211,8 @@ namespace BfskaCreator.Core
                 var container=ReferenceBfres.Load(settings.ReferencePath);
                 version=container.Version;reference=container.Find(data.Name);
             }
-            var anim=Build(data,settings,reference,token);
+            var limits=new Dictionary<Channel,double>();
+            var anim=Build(data,settings,reference,token,limits);
             Directory.CreateDirectory(directory);
             string path=Path.Combine(directory,data.Name+".bfska");
             string temp=Path.Combine(directory,"."+Guid.NewGuid().ToString("N")+".tmp");
@@ -222,11 +228,12 @@ namespace BfskaCreator.Core
                     anim.Export(temp,context);loaded=new SkeletalAnim();loaded.Import(temp);
                 }
                 if(ReferenceVersion(temp)!=version)throw new InvalidDataException("BFSKA version header failed validation.");
-                Verify(data,anim,loaded,token);
+                Verify(data,anim,loaded,token,limits);
                 token.ThrowIfCancellationRequested();
                 if(File.Exists(path)) File.Replace(temp,path,null); else File.Move(temp,path);
             } finally { if(File.Exists(temp)) File.Delete(temp); }
             return new ExportResult{Path=path,Bytes=new FileInfo(path).Length,SourceKeys=data.SourceKeys,
+                AdaptiveLimits=limits.ToDictionary(pair=>(pair.Key.Bone,pair.Key.Index),pair=>pair.Value),
                 ExportKeys=anim.BoneAnims.Sum(b=>b.Curves.Sum(c=>c.Frames.Length)),Bones=anim.BoneAnims.Count};
         }
     }

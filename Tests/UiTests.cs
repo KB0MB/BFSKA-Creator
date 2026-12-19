@@ -43,6 +43,13 @@ namespace BfskaCreator.Tests
                             await main.LoadFile(fbx);
                         }else main.PopulatePreview();
                         ExplorerDialogs.ValidateFolderDialog();
+                        var clean=Descendants(main).OfType<CheckBox>().Single(c=>c.Text=="Clean curves");
+                        var adaptive=Descendants(main).OfType<CheckBox>().Single(c=>c.Text=="Skeleton-aware compression");
+                        if(!adaptive.Checked||!adaptive.Enabled)throw new Exception("Skeleton-aware mode should be on by default.");
+                        clean.Checked=false;
+                        if(adaptive.Enabled)throw new Exception("Skeleton-aware mode requires cleaning.");
+                        clean.Checked=true;
+                        if(!adaptive.Enabled)throw new Exception("Skeleton-aware mode did not re-enable.");
                         var grid=Descendants(main).OfType<DataGridView>().Single();
                         if(grid.Columns.Count!=3||grid.Columns.Contains("Source")||grid.Columns.Contains("Status")||grid.AllowUserToResizeColumns||grid.AllowUserToOrderColumns)
                             throw new Exception("Animation table must contain only fixed name/frame/loop columns.");
@@ -56,6 +63,35 @@ namespace BfskaCreator.Tests
                         grid.Rows[0].Cells["Loop"].Value=manualLoop;
                         if(((Clip)grid.Rows[0].Tag).Loop!=manualLoop)throw new Exception("Loop checkbox did not update its animation.");
                         var mainSearch=Descendants(main).OfType<TextBox>().First();
+                        if(fbx==null){
+                            var first=(Clip)grid.Rows[0].Tag;
+                            grid.Focus();
+                            grid.CurrentCell=grid.Rows[0].Cells["Frames"];
+                            grid.BeginEdit(true);
+                            var input=(TextBox)grid.EditingControl;
+                            foreach(string invalid in new[]{"-1","49","1.5","invalid"}){
+                                input.Text=invalid;
+                                if(main.CommitGridEdit()||first.FrameLimit.HasValue)throw new Exception("Invalid frame limit accepted: "+invalid);
+                            }
+                            input.Text="47";
+                            if(!main.CommitGridEdit()||first.FrameLimit!=47)throw new Exception("Frame edit was not committed.");
+                            mainSearch.Text="Wait";mainSearch.Clear();
+                            if(Convert.ToString(grid.Rows[0].Cells["Frames"].Value)!="47"||((Clip)grid.Rows[1].Tag).FrameLimit.HasValue)
+                                throw new Exception("Frame limits must persist per clip through filtering.");
+                            grid.CurrentCell=grid.Rows[0].Cells["Frames"];
+                            grid.BeginEdit(true);
+                            grid.EditingControl.Text="12";grid.CancelEdit();
+                            if(first.FrameLimit!=47)throw new Exception("Cancelled frame edit changed the limit.");
+                            grid.BeginEdit(true);
+                            grid.EditingControl.Text="0";
+                            grid.CurrentCell=grid.Rows[1].Cells["Name"];
+                            if(first.FrameLimit!=0)throw new Exception("Leaving a frame cell did not commit the edit.");
+                            grid.CurrentCell=grid.Rows[0].Cells["Frames"];
+                            grid.BeginEdit(true);
+                            grid.EditingControl.Text="";
+                            if(!grid.EndEdit()||first.FrameLimit.HasValue||Convert.ToString(grid.CurrentCell.Value)!="48")
+                                throw new Exception("Clearing the frame limit did not restore the take.");
+                        }
                         mainSearch.Text=((Clip)grid.Rows[0].Tag).Name;mainSearch.Clear();
                         if(((Clip)grid.Rows[0].Tag).Loop!=manualLoop||Convert.ToBoolean(grid.Rows[1].Cells["Loop"].Value)!=secondLoop)
                             throw new Exception("Loop must persist per animation across filtering.");

@@ -95,6 +95,16 @@ namespace BfskaCreator.Core
             return CurveFitter.Fit(dense,tolerance,token);
         }
 
+        // Refit from the original graph, never from an already approximated curve.
+        internal static AnimCurve RefitRotation(List<Key> source,AnimCurve baseline,double tolerance,double packing,CancellationToken token)
+        {
+            var keys=CurveFitter.Fit(source,tolerance,token);
+            if(keys.Count==1)return null; // The original first value is already in the bone's base pose.
+            if(CurveEncoding.PayloadSize(baseline)<=16)return baseline;
+            var best=Consider(Encode(keys,baseline,false),baseline,source,tolerance+packing,token);
+            return Consider(Encode(FitLinear(source,tolerance,token),baseline,true),best,source,tolerance+packing,token);
+        }
+
         internal static AnimCurve Choose(List<Key> source,AnimCurve baseline,double fitTolerance,double packingTolerance,CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
