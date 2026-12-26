@@ -19,6 +19,7 @@ namespace BfskaCreator.Tests
             string temp=Path.Combine(Path.GetTempPath(),"BfskaCreatorTests-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(temp);
             var token=CancellationToken.None;
             EncodingTests.Run(temp,Assert);
+            AnimTests.Run(temp,Assert);
             ReferenceTests.Run(temp,Assert);
             WiiUTests.Run(temp,Assert);
             var constant=Enumerable.Range(0,21).Select(i=>new Key{Time=i,Value=3}).ToList();
@@ -128,7 +129,7 @@ namespace BfskaCreator.Tests
             yield return indent+control.GetType().Name+" "+control.Text+" "+control.Bounds+" font="+control.Font.Size+" dpiFont="+control.Font.Height;
             foreach(System.Windows.Forms.Control child in control.Controls)foreach(string line in Layout(child,indent+"  "))yield return line;
         }
-        // --export source.fbx outputDir [takeName|--all] [reference.bfres] [sdkReferencesDir] [--no-skeleton-aware]
+        // --export source.fbx|source.anim outputDir [takeName|--all] [reference.bfres] [sdkReferencesDir] [--no-skeleton-aware]
         public static int Export(string[] args)
         {
             var settings=new Settings();
@@ -136,14 +137,14 @@ namespace BfskaCreator.Tests
                 settings.SkeletonAware=args.Last()=="--skeleton-aware";
                 args=args.Take(args.Length-1).ToArray();
             }
-            if(args.Length<3)throw new ArgumentException("--export source.fbx outputDir [takeName|--all] [reference.bfres] [sdkReferencesDir] [--no-skeleton-aware]");
+            if(args.Length<3)throw new ArgumentException("--export source.fbx|source.anim outputDir [takeName|--all] [reference.bfres] [sdkReferencesDir] [--no-skeleton-aware]");
             Directory.CreateDirectory(args[2]);
             string report=Path.Combine(args[2],"export-report.txt");
             if(args.Length>4&&args[4]!="-"){settings.ReferencePath=args[4];settings.AutoSetLoopFlags=true;settings.AutoAssignUserData=true;}
             var lines=new List<string>();
             var watch=System.Diagnostics.Stopwatch.StartNew();
             int failures=0;
-            using(var reader=new FbxReader(args[1])){
+            using(var reader=AnimReader.Open(new[]{args[1]},CancellationToken.None)){
                 lines.Add(reader.Clips.Count+" takes, "+reader.Bones.Count+" bones, "+reader.Fps+" FPS");
                 var clips=args.Length<=3||args[3]=="--all"?reader.Clips:reader.Clips.Where(c=>c.Name==args[3]).ToList();
                 if(clips.Count==0)throw new InvalidDataException("Take not found.");
@@ -163,7 +164,7 @@ namespace BfskaCreator.Tests
                 lines.Add("Export elapsed: "+watch.Elapsed);
                 File.WriteAllLines(report,lines);
             }
-            lines.Add("Including FBX cleanup: "+watch.Elapsed);File.WriteAllLines(report,lines);
+            lines.Add("Including reader cleanup: "+watch.Elapsed);File.WriteAllLines(report,lines);
             return failures==0?0:1;
         }
         static long CheckSdk(ExportResult result,string tsv,Settings settings)

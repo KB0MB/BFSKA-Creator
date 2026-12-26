@@ -12,6 +12,7 @@ namespace BfskaCreator.Core
         public int Version = 10;
         public bool Clean = true;
         public bool SkeletonAware = true;
+        public bool DeduplicateTotkFrames = true;
         public bool ExportScale;
         public bool Reverse;
         public bool Loop;

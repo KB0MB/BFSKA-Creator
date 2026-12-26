@@ -24,6 +24,8 @@ namespace BfskaCreator.Tests
                     throw new Exception("Clipped docked control: "+control.GetType().Name+" "+control.Text);
                 if(control.Visible&&(control is Button||control is CheckBox)&&control.Bottom>control.Parent.ClientSize.Height+1)
                     throw new Exception("Clipped interactive control: "+control.Text);
+                if(form is OptionsDialog&&control.Visible&&control is CheckBox&&control.Height<control.PreferredSize.Height)
+                    throw new Exception("Clipped export option label: "+control.Text);
             }
         }
         static IEnumerable<Control> Descendants(Control parent)
@@ -107,7 +109,10 @@ namespace BfskaCreator.Tests
                             if(autoUserData.Checked)throw new Exception("User Data assignment must be opt-in.");
                             autoUserData.Checked=true;
                             var version=Descendants(settings).OfType<ComboBox>().Single();
+                            var sharing=Descendants(settings).OfType<CheckBox>().Single(c=>c.Text=="Deduplicate frame tables (TOTK)");
+                            if(!sharing.Checked||!sharing.Enabled)throw new Exception("TOTK frame sharing must default on.");
                             version.SelectedIndex=3;
+                            if(sharing.Enabled)throw new Exception("BOTW must not enable frame sharing.");
                             if(autoLoop.Text!="Auto-set existing loop flags (BOTW)"||!autoLoop.Enabled)throw new Exception("BOTW loop label/profile mismatch.");
                             version.SelectedIndex=4;
                             if(!version.Text.Contains("Wii U")||!autoLoop.Enabled||autoLoop.Text!="Auto-set existing loop flags (BOTW)")throw new Exception("Wii U profile is missing BOTW loop defaults.");
@@ -115,10 +120,13 @@ namespace BfskaCreator.Tests
                             version.SelectedIndex=1;
                             if(autoLoop.Enabled)throw new Exception("Unknown version must not guess a loop catalogue.");
                             version.SelectedIndex=0;
+                            if(!sharing.Enabled||!sharing.Checked)throw new Exception("Lost TOTK frame sharing preference.");
+                            sharing.Checked=false;
                             if(autoLoop.Text!="Auto-set existing loop flags (TOTK)"||!autoLoop.Enabled)throw new Exception("TOTK loop label/profile mismatch.");
                             typeof(OptionsDialog).GetMethod("Save",BindingFlags.Instance|BindingFlags.NonPublic).Invoke(settings,null);
                             if(settings.DialogResult!=DialogResult.OK||!settings.Value.AutoSetLoopFlags)throw new Exception("Auto-loop setting did not save.");
                             if(!settings.Value.AutoAssignUserData)throw new Exception("User Data assignment did not save.");
+                            if(settings.Value.DeduplicateTotkFrames)throw new Exception("Frame sharing opt-out did not save.");
                             settings.Close();
                         }
                         string reference=ReferenceTests.Create(directory,8);
@@ -175,6 +183,26 @@ namespace BfskaCreator.Tests
                             filter.Close();
                         }
                         BoneFilterUiTests.Run(directory,Capture);
+                        referenceSettings.ReferencePath="";
+                        var batch=Directory.CreateDirectory(Path.Combine(directory,Guid.NewGuid().ToString("N"))).FullName;
+                        var fields=BindingFlags.Instance|BindingFlags.NonPublic;
+                        var destination=(TextBox)typeof(MainForm).GetField("output",fields).GetValue(main);
+                        destination.Text=batch;
+                        await main.LoadFiles(AnimTests.Fixtures(batch));
+                        if(grid.Rows.Count!=2||adaptive.Enabled)throw new Exception("Incorrect .anim import UI.");
+                        var status=(Label)typeof(MainForm).GetField("status",fields).GetValue(main);
+                        var cancel=Descendants(main).OfType<Button>().Single(b=>b.Text=="Cancel");
+                        var export=typeof(MainForm).GetMethod("Export",fields);
+                        foreach(string at in new[]{"Baked:","Graph:"}){
+                            EventHandler cancelAfter=(sender,args)=>{if(status.Text.StartsWith(at))cancel.PerformClick();};
+                            status.TextChanged+=cancelAfter;
+                            await (System.Threading.Tasks.Task)export.Invoke(main,new object[]{true,false});
+                            status.TextChanged-=cancelAfter;
+                            if(!status.Text.StartsWith("Cancelled.")||Directory.GetFiles(batch).Length!=2)
+                                throw new Exception("Cancelled batch left files behind: "+status.Text);
+                        }
+                        await (System.Threading.Tasks.Task)export.Invoke(main,new object[]{true,false});
+                        if(Directory.GetFiles(batch,"*.bfska").Length!=2)throw new Exception("Retry after cancellation failed.");
                         File.WriteAllText(Path.Combine(directory,"ui-test.log"),"PASS: standard folder-dialog COM options, fixed animation columns, per-animation loop persistence, normal/Shift bone selection, presets, search, settings, minimum-size layouts and exclusion-aware translation trees (disabled ancestors, mouse/keyboard, bulk/preset actions, empty trees and restored selections).");
                     }catch(Exception ex){File.WriteAllText(Path.Combine(directory,"ui-test.log"),ex.ToString());result=1;}
                     finally{main.Close();}

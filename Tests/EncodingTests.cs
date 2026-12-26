@@ -10,8 +10,39 @@ namespace BfskaCreator.Tests
 {
     internal static class EncodingTests
     {
+        static void FrameSharing(string directory,Action<bool,string> check)
+        {
+            check(Newtonsoft.Json.JsonConvert.DeserializeObject<Settings>("{}").DeduplicateTotkFrames,
+                "existing settings inherit frame sharing");
+            var data=new AnimationData{Name="SharedTimes",Start=0,End=10,
+                Bones=new List<Core.Bone>{new Core.Bone{Name="Root",Parent=-1}},
+                Channels=Enumerable.Range(6,3).Select(axis=>new Channel{Bone="Root",Index=axis,
+                    Keys=new List<Key>{new Key{Time=0,Value=axis},new Key{Time=10,Value=axis*2}}}).ToList()};
+            foreach(int target in new[]{10,5,4,8,9,10}) {
+                foreach(bool reference in new[]{false,true}) {
+                    if(reference&&target!=5&&target!=10)continue;
+                    var settings=new Settings{Version=reference?(target==10?5:10):target,Clean=false};
+                    if(reference)settings.ReferencePath=ReferenceTests.Create(directory,target);
+                    var result=BfskaWriter.Export(data,settings,directory,CancellationToken.None);
+                    var bytes=File.ReadAllBytes(result.Path);
+                    settings.DeduplicateTotkFrames=false;
+                    var separate=BfskaWriter.Export(data,settings.Copy(),directory,CancellationToken.None);
+                    check(target==10?result.Bytes==separate.Bytes-16:bytes.SequenceEqual(File.ReadAllBytes(separate.Path)),
+                        "only TOTK shares two redundant aligned tables, target "+target+" reference "+reference);
+                    check(!Syroot.NintenTools.NSW.Bfres.Core.ResFileSaver.ShareSkeletalFrameTables,"writer flag restored");
+                    if(target!=10)continue;
+                    var loaded=new SkeletalAnim();
+                    using(var stream=new MemoryStream(bytes))loaded.Import(stream);
+                    var curves=loaded.BoneAnims.Single().Curves;
+                    curves[0].Frames[1]=7;
+                    check(curves[1].Frames[1]==10&&curves[2].Frames[1]==10,"shared tables remain independently editable");
+                }
+            }
+        }
+
         internal static void Run(string directory,Action<bool,string> check)
         {
+            FrameSharing(directory,check);
             double peak;
             check(Math.Abs(CurveFitter.Maximum(new[]{0d,2d,-2d,1e-16},out peak)-.5)<1e-12&&Math.Abs(peak-.5)<1e-12,
                 "near-quadratic error peak is not lost to root cancellation");

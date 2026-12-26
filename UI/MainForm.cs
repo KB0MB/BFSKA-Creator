@@ -15,11 +15,11 @@ namespace BfskaCreator.UI
     public sealed class MainForm : Form
     {
         Settings settings;
-        FbxReader reader;
+        IAnimationReader reader;
         readonly List<Clip> clips=new List<Clip>();
         readonly List<string> log=new List<string>();
         readonly DataGridView grid=new DataGridView{Dock=DockStyle.Fill,Margin=Padding.Empty};
-        readonly Label fileLabel=Theme.Label("No FBX loaded"),details=Theme.Label("0 animations",true),status=Theme.Label("Ready",true);
+        readonly Label fileLabel=Theme.Label("No animation loaded"),details=Theme.Label("0 animations",true),status=Theme.Label("Ready",true);
         readonly TextBox search=Theme.TextBox(),output=Theme.TextBox();
         readonly CheckBox clean=Theme.Check("Clean curves"),scale=Theme.Check("Export scale"),reverse=Theme.Check("Reverse");
         readonly CheckBox adaptive=Theme.Check("Skeleton-aware compression");
@@ -44,7 +44,8 @@ namespace BfskaCreator.UI
             var title=Theme.Label("BFSKA Creator");title.Font=new Font("Segoe UI Semibold",19);
             header.Controls.Add(title,0,0);
             var actions=Theme.Flow();
-            open=Theme.Button("Open FBX",async()=>await OpenDialog(),true);options=Theme.Button("Settings",EditSettings);
+            open=Theme.Button("Open",async()=>await OpenDialog(),true);options=Theme.Button("Settings",EditSettings);
+            tips.SetToolTip(open,"Open one FBX or multiple Maya .anim files.");
             actions.Controls.Add(open);actions.Controls.Add(options);header.Controls.Add(actions,1,0);layout.Controls.Add(header,0,0);
             var info=Theme.Table(2,-65,-35);info.Controls.Add(fileLabel,0,0);details.TextAlign=ContentAlignment.MiddleRight;info.Controls.Add(details,1,0);layout.Controls.Add(info,0,1);
             var tools=Theme.Table(4,80,-100,128,128);
@@ -71,12 +72,12 @@ namespace BfskaCreator.UI
             var footer=Theme.Table(2,-75,-25);footer.Controls.Add(status,0,0);footer.Controls.Add(progress,1,0);layout.Controls.Add(footer,0,8);
             clean.Checked=settings.Clean;scale.Checked=settings.ExportScale;reverse.Checked=settings.Reverse;output.Text=settings.OutputDirectory;
             adaptive.Checked=settings.SkeletonAware;
-            clean.CheckedChanged+=(s,e)=>adaptive.Enabled=clean.Checked&&!busy;
+            clean.CheckedChanged+=(s,e)=>UpdateEnabled();
             tips.SetToolTip(adaptive,"Allow up to 10x the rotation tolerance (maximum 0.03 degrees) on shorter chains. Check joint positions against normal cleanup every quarter frame.");
             tips.SetToolTip(clean,"Fit cubic curves within the error limits in Settings. Constant channels become base values.");
             tips.SetToolTip(scale,"Include animated scale channels. Leave off to use the target skeleton's scale.");
             tips.SetToolTip(reverse,"Reverse time and tangent direction for this export.");
-            tips.SetToolTip(remove,"Remove selected takes from this export list only. The FBX is never modified.");
+            tips.SetToolTip(remove,"Remove selected takes from this export list only. Source files are never modified.");
             search.TextChanged+=(s,e)=>RefreshList();
             grid.SelectionChanged+=(s,e)=>UpdateEnabled();
             grid.CellDoubleClick+=(s,e)=>{if(e.RowIndex>=0&&e.ColumnIndex==0)Rename();};
@@ -119,7 +120,7 @@ namespace BfskaCreator.UI
             DragEnter+=(s,e)=>{if(!busy&&e.Data.GetDataPresent(DataFormats.FileDrop))e.Effect=DragDropEffects.Copy;};
             DragDrop+=async(s,e)=>{
                 var files=e.Data.GetData(DataFormats.FileDrop) as string[];
-                if(!busy&&files?.Length==1&&Path.GetExtension(files[0]).Equals(".fbx",StringComparison.OrdinalIgnoreCase))await LoadFile(files[0]);
+                if(!busy&&files?.Length>0)await LoadFiles(files);
             };
             FormClosing+=OnClosing;
             UpdateFilters();UpdateEnabled();
@@ -143,7 +144,7 @@ namespace BfskaCreator.UI
             bool loaded=reader!=null;int selected=grid.SelectedRows.Count;
             open.Enabled=options.Enabled=search.Enabled=output.Enabled=browse.Enabled=!busy;
             foreach(var c in new[]{clean,scale,reverse})c.Enabled=!busy;
-            adaptive.Enabled=clean.Checked&&!busy;
+            adaptive.Enabled=clean.Checked&&!busy&&!(reader is AnimReader);
             bones.Enabled=translations.Enabled=loaded&&!busy;
             rename.Enabled=loaded&&!busy&&selected==1;remove.Enabled=loaded&&!busy&&selected>0;
             exportAll.Enabled=loaded&&!busy&&clips.Count>0;exportSelected.Enabled=loaded&&!busy&&selected>0;
@@ -196,33 +197,36 @@ namespace BfskaCreator.UI
             grid.ClearSelection();
             foreach(DataGridViewRow row in grid.Rows)row.Selected=selected.Contains(((Clip)row.Tag).Index);
             if(grid.SelectedRows.Count==0&&grid.Rows.Count>0)grid.Rows[0].Selected=true;
-            details.Text=reader==null?"0 animations":clips.Count+" animations  /  "+reader.Bones.Count+" bones  /  "+reader.Fps.ToString("0.###")+" FPS";
+            details.Text=reader==null?"0 animations":clips.Count+" animations  /  "+reader.Bones.Count+" bones  /  "+(reader.Fps>0?reader.Fps.ToString("0.###"):"Mixed")+" FPS";
             UpdateEnabled();
         }
         async Task OpenDialog()
         {
-            using(var dialog=new OpenFileDialog{Title="Open Animation FBX",Filter="FBX animation|*.fbx",CheckFileExists=true})
-                if(dialog.ShowDialog(this)==DialogResult.OK)await LoadFile(dialog.FileName);
+            using(var dialog=new OpenFileDialog{Title="Open Animations",Filter="Animations|*.fbx;*.anim|FBX animation|*.fbx|Maya animation|*.anim",Multiselect=true,CheckFileExists=true})
+                if(dialog.ShowDialog(this)==DialogResult.OK)await LoadFiles(dialog.FileNames);
         }
-        public async Task LoadFile(string path)
+        public Task LoadFile(string path) { return LoadFiles(new[]{path}); }
+        internal async Task LoadFiles(string[] paths)
         {
-            if(busy)return;
-            SetBusy(true);cancellation=new CancellationTokenSource();Log("Loading "+Path.GetFileName(path)+"...");
-            FbxReader candidate=null;
+            if(busy||paths.Length==0)return;
+            string label=paths.Length==1?Path.GetFileName(paths[0]):paths.Length+" animation files";
+            SetBusy(true);cancellation=new CancellationTokenSource();Log("Loading "+label+"...");
+            IAnimationReader candidate=null;
             try{
                 if(!string.IsNullOrWhiteSpace(settings.ReferencePath))await Task.Run(()=>ReferenceBfres.Load(settings.ReferencePath));
-                candidate=await Task.Run(()=>new FbxReader(path));
-                if(cancellation.IsCancellationRequested){var abandoned=candidate;candidate=null;await Task.Run(()=>abandoned.Dispose());return;}
+                candidate=await Task.Run(()=>AnimReader.Open(paths,cancellation.Token));
+                cancellation.Token.ThrowIfCancellationRequested();
                 var old=reader;reader=candidate;candidate=null;
+                old?.Dispose();
                 clips.Clear();clips.AddRange(reader.Clips);
                 ApplyLoopDefaults();
-                search.Clear();fileLabel.Text=Path.GetFileName(path);tips.SetToolTip(fileLabel,path);
-                if(string.IsNullOrWhiteSpace(output.Text))output.Text=Path.Combine(Path.GetDirectoryName(path),"BFSKA");
+                search.Clear();fileLabel.Text=label;tips.SetToolTip(fileLabel,paths[0]);
+                if(string.IsNullOrWhiteSpace(output.Text))output.Text=Path.Combine(Path.GetDirectoryName(paths[0]),"BFSKA");
                 RefreshList();UpdateFilters();
-                if(old!=null){Log("Releasing previous FBX...");await Task.Run(()=>old.Dispose());}
-                Log("Loaded "+clips.Count+" animations.");
-            }catch(Exception ex){Error(ex);}
-            finally{if(candidate!=null)await Task.Run(()=>candidate.Dispose());cancellation.Dispose();cancellation=null;SetBusy(false);if(closeAfterCancel)Close();}
+                Log("Loaded "+clips.Count+" animation(s)."+(reader is AnimReader?" No rig in .anim; skeleton-aware compression is off.":""));
+            }catch(OperationCanceledException){Log("Loading cancelled.");}
+            catch(Exception ex){Error(ex);}
+            finally{candidate?.Dispose();cancellation.Dispose();cancellation=null;SetBusy(false);if(closeAfterCancel)Close();}
         }
         void Rename()
         {
@@ -282,6 +286,7 @@ namespace BfskaCreator.UI
             var targets=all?clips.ToList():Selected();if(targets.Count==0)return;
             if(!CommitGridEdit())return;
             Snapshot();var exportSettings=settings.Copy();string directory=output.Text.Trim(),singleExportName=null;
+            HashSet<string> overwrite;
             try{
                 exportSettings.Validate();
                 if(chooseDestination&&targets.Count==1){
@@ -298,31 +303,46 @@ namespace BfskaCreator.UI
                 directory=Path.GetFullPath(directory);
                 foreach(var c in targets)BfskaWriter.ValidateName(singleExportName??c.Name);
                 if(targets.Select(c=>c.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=targets.Count)throw new InvalidDataException("Duplicate export names. Rename the duplicate takes before exporting.");
-                int exists=targets.Count(c=>File.Exists(Path.Combine(directory,(singleExportName??c.Name)+".bfska")));
-                if(exists>0&&MessageBox.Show(this,"Replace "+exists+" existing BFSKA file(s)?","Confirm Export",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
+                overwrite=new HashSet<string>(targets.Select(c=>Path.Combine(directory,(singleExportName??c.Name)+".bfska")).Where(File.Exists),StringComparer.OrdinalIgnoreCase);
+                if(overwrite.Count>0&&MessageBox.Show(this,"Replace "+overwrite.Count+" existing BFSKA file(s)?","Confirm Export",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
             }catch(Exception ex){Error(ex);return;}
             SaveSettings();SetBusy(true);progress.Style=ProgressBarStyle.Continuous;progress.Maximum=targets.Count;progress.Value=0;
             cancellation=new CancellationTokenSource();var token=cancellation.Token;
-            int completed=0,failed=0;
+            var pending=new List<BfskaWriter.PendingExport>();
+            int failed=0;
             try{
                 foreach(var clip in targets){
-                    token.ThrowIfCancellationRequested();Log("Exporting "+clip.Name+" ("+(completed+failed+1)+"/"+targets.Count+")...");
+                    token.ThrowIfCancellationRequested();Log("Exporting "+clip.Name+" ("+(pending.Count+failed+1)+"/"+targets.Count+")...");
                     try{
                         var clipSettings=exportSettings.Copy();clipSettings.Loop=clip.Loop;clipSettings.KeepManualLoop=true;
-                        var result=await Task.Run(()=>{
+                        var staged=await Task.Run(()=>{
                             var graph=reader.Read(clip,clipSettings,token);
                             if(singleExportName!=null)graph.Name=singleExportName;
-                            return BfskaWriter.Export(graph,clipSettings,directory,token);
+                            return BfskaWriter.Prepare(graph,clipSettings,directory,token);
                         });
-                        Log(clip.Name+": "+result.SourceKeys+" -> "+result.ExportKeys+" keys, "+(result.Bytes/1024d).ToString("0.0")+" KB");completed++;
+                        pending.Add(staged);
+                        var result=staged.Result;
+                        Log(clip.Name+": "+result.SourceKeys+" -> "+result.ExportKeys+" keys, "+(result.Bytes/1024d).ToString("0.0")+" KB");
                     }catch(OperationCanceledException){throw;}
                     catch(Exception ex){Log(clip.Name+": "+ex.Message);failed++;}
-                    progress.Value=completed+failed;RefreshList();
+                    progress.Value=pending.Count+failed;RefreshList();
                 }
-                Log("Exported "+completed+" animation(s)"+(failed>0?"; "+failed+" failed. See Export Log.":"."));
+                token.ThrowIfCancellationRequested();
+                cancel.Enabled=false;
+                foreach(var file in pending){
+                    try{file.Publish(overwrite.Contains(file.Result.Path));}
+                    catch(Exception ex){Log(Path.GetFileName(file.Result.Path)+": "+ex.Message);failed++;}
+                }
+                Log("Exported "+(targets.Count-failed)+" animation(s)"+(failed>0?"; "+failed+" failed. See Export Log.":"."));
                 if(failed>0)MessageBox.Show(this,failed+" animation(s) could not be exported. See Export Log for details. Existing files for failed exports were left unchanged.","Export Results",MessageBoxButtons.OK,MessageBoxIcon.Warning);
-            }catch(OperationCanceledException){Log("Cancelled. "+completed+" completed exports retained.");}
-            finally{cancellation.Dispose();cancellation=null;SetBusy(false);if(closeAfterCancel)Close();}
+            }catch(OperationCanceledException){Log("Cancelled. No animations were saved.");}
+            finally{
+                foreach(var file in pending){
+                    try{file.Dispose();}
+                    catch(Exception ex){Log("Temporary file cleanup failed: "+ex.Message);}
+                }
+                cancellation.Dispose();cancellation=null;SetBusy(false);if(closeAfterCancel)Close();
+            }
         }
         void ShowLog()
         {
@@ -330,13 +350,10 @@ namespace BfskaCreator.UI
                 Theme.Form(dialog);var text=Theme.TextBox(string.Join(Environment.NewLine,log));text.Multiline=true;text.ReadOnly=true;text.ScrollBars=ScrollBars.Both;text.WordWrap=false;dialog.Controls.Add(text);dialog.ShowDialog(this);
             }
         }
-        async void OnClosing(object sender,FormClosingEventArgs e)
+        void OnClosing(object sender,FormClosingEventArgs e)
         {
             if(busy){e.Cancel=true;closeAfterCancel=true;cancellation?.Cancel();status.Text="Finishing the current operation before closing...";return;}
-            if(reader!=null){
-                e.Cancel=true;SaveSettings();SetBusy(true);Log("Releasing FBX...");
-                var old=reader;reader=null;await Task.Run(()=>old.Dispose());SetBusy(false);Close();return;
-            }
+            reader?.Dispose();reader=null;
             SaveSettings();
         }
         public void PopulatePreview()

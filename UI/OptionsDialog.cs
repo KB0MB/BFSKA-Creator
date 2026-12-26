@@ -14,6 +14,8 @@ namespace BfskaCreator.UI
         readonly int[] versions={10,9,8,5,4};
         readonly TextBox reference=Theme.TextBox();
         readonly CheckBox autoLoops=Theme.Check("Auto-set existing loop flags");
+        readonly CheckBox deduplicate=Theme.Check("Deduplicate frame tables (TOTK)");
+        uint? referenceVersion;
         readonly CheckBox autoUserData=Theme.Check("Auto-assign existing User Data (BOTW)");
         readonly NumericUpDown rotation=Number(.003m),translation=Number(.0001m),scale=Number(.00001m),unit=Number(1);
         static NumericUpDown Number(decimal value)
@@ -25,8 +27,8 @@ namespace BfskaCreator.UI
         {
             Value=settings.Copy();Theme.Form(this);Text="Export Settings";ClientSize=new Size(800,556);MinimumSize=new Size(780,596);
             MaximizeBox=false;MinimizeBox=false;Padding=new Padding(20);
-            var layout=Theme.Table(2,250,-100);layout.RowCount=10;layout.RowStyles.Clear();
-            for(int i=0;i<9;i++)layout.RowStyles.Add(new RowStyle(SizeType.Absolute,48));
+            var layout=Theme.Table(2,250,-100);layout.RowCount=11;layout.RowStyles.Clear();
+            for(int i=0;i<10;i++)layout.RowStyles.Add(new RowStyle(SizeType.Absolute,i<6?48:36));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));Controls.Add(layout);
             version.Items.AddRange(new object[]{"Switch v10 (TOTK)","Switch v9","Switch v8","Switch v5.0.3 (BOTW)","Wii U v4.5.0.3 (BOTW)"});version.SelectedIndex=Array.IndexOf(versions,settings.Version);
             reference.Text=settings.ReferencePath;
@@ -48,20 +50,27 @@ namespace BfskaCreator.UI
             for(int i=0;i<labels.Length;i++){layout.Controls.Add(Theme.Label(labels[i]),0,i);layout.Controls.Add(controls[i],1,i);}
             var hint=Theme.Label("Reference metadata matches export names. Loop checkboxes remain editable.",true);
             layout.Controls.Add(hint,0,6);layout.SetColumnSpan(hint,2);
+            foreach(var option in new[]{autoLoops,autoUserData,deduplicate}){
+                option.Margin=Padding.Empty;
+                option.Anchor=AnchorStyles.Left;
+            }
             autoLoops.Checked=settings.AutoSetLoopFlags;
             version.SelectedIndexChanged+=(s,e)=>UpdateLoopLabel();
             UpdateLoopLabel();
             layout.Controls.Add(autoLoops,0,7);layout.SetColumnSpan(autoLoops,2);
             autoUserData.Checked=settings.AutoAssignUserData;
             layout.Controls.Add(autoUserData,0,8);layout.SetColumnSpan(autoUserData,2);
+            deduplicate.Checked=settings.DeduplicateTotkFrames;
+            layout.Controls.Add(deduplicate,0,9);layout.SetColumnSpan(deduplicate,2);
             var actions=Theme.Flow();actions.FlowDirection=FlowDirection.RightToLeft;
             actions.Controls.Add(Theme.Button("Save",Save,true));
             actions.Controls.Add(Theme.Button("Cancel",()=>DialogResult=DialogResult.Cancel));
-            layout.Controls.Add(actions,0,9);layout.SetColumnSpan(actions,2);
+            layout.Controls.Add(actions,0,10);layout.SetColumnSpan(actions,2);
         }
         void UpdateLoopLabel()
         {
             int selected=version.SelectedIndex<0?0:versions[version.SelectedIndex];
+            deduplicate.Enabled=referenceVersion.HasValue?referenceVersion.Value==BfskaWriter.TotkVersion:selected==10;
             if(!string.IsNullOrWhiteSpace(reference.Text)){
                 autoLoops.Enabled=true;autoLoops.Text="Auto-set existing loop flags (reference BFRES)";
                 autoUserData.Text="Auto-assign existing User Data (reference BFRES)";return;
@@ -74,8 +83,13 @@ namespace BfskaCreator.UI
         void UpdateVersion()
         {
             version.Enabled=string.IsNullOrWhiteSpace(reference.Text);
+            referenceVersion=null;
             if(!version.Enabled){
-                try{version.SelectedIndex=Array.IndexOf(versions,ReferenceBfres.Load(reference.Text.Trim()).Profile);}
+                try{
+                    var loaded=ReferenceBfres.Load(reference.Text.Trim());
+                    referenceVersion=loaded.Version;
+                    version.SelectedIndex=Array.IndexOf(versions,loaded.Profile);
+                }
                 catch{ /* Save reports an invalid reference without interrupting path entry. */ }
             }
             UpdateLoopLabel();
@@ -92,6 +106,7 @@ namespace BfskaCreator.UI
                 Value.ScaleTolerance=(double)scale.Value;Value.TranslationScale=(double)unit.Value;
                 Value.AutoSetLoopFlags=autoLoops.Checked;
                 Value.AutoAssignUserData=autoUserData.Checked;
+                Value.DeduplicateTotkFrames=deduplicate.Checked;
                 Value.Validate();DialogResult=DialogResult.OK;
             }catch(Exception ex){MessageBox.Show(this,ex.Message,"Settings",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
         }

@@ -1,117 +1,158 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
-using System.Linq;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
 using BfskaCreator.Core;
 
 namespace BfskaCreator.Interop
 {
-    public sealed class FbxReader : IDisposable
+    public interface IAnimationReader : IDisposable
     {
-        const string Dll="Bfska.FbxBridge.dll";
-        [StructLayout(LayoutKind.Sequential)] struct NativeKey { public double Time,Value,In,Out; }
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern IntPtr bc_open(byte[] path);
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern IntPtr bc_open_error();
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern void bc_close(IntPtr c);
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern double bc_fps(IntPtr c);
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern int bc_bone_count(IntPtr c);
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern IntPtr bc_bone_name(IntPtr c,int b);
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern int bc_bone_parent(IntPtr c,int b);
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern double bc_base_value(IntPtr c,int b,int channel);
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern int bc_stack_count(IntPtr c);
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern IntPtr bc_stack_name(IntPtr c,int s);
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern double bc_stack_frames(IntPtr c,int s);
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern int bc_key_count(IntPtr c,int s,int b,int channel);
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern int bc_read_keys(IntPtr c,int s,int b,int channel,[Out] NativeKey[] keys,int capacity);
-        [DllImport(Dll,CallingConvention=CallingConvention.Cdecl)] static extern IntPtr bc_error(IntPtr c);
-        IntPtr context;
-        public List<Bone> Bones { get; } = new List<Bone>();
-        public List<Clip> Clips { get; } = new List<Clip>();
-        public double Fps { get; }
+        List<Bone> Bones { get; }
+        List<Clip> Clips { get; }
+        double Fps { get; }
+        AnimationData Read(Clip clip,Settings settings,CancellationToken token);
+    }
+
+    public sealed class FbxReader : IAnimationReader
+    {
+        readonly object gate=new object();
+        readonly DateTime modified;
+        Process worker;
+        BinaryReader input;
+        BinaryWriter output;
+        bool disposed;
+        public List<Bone> Bones { get; private set; }
+        public List<Clip> Clips { get; }=new List<Clip>();
+        public double Fps { get; private set; }
         public string FileName { get; }
-        static string Utf8(IntPtr p)
+        internal int WorkerId { get { return worker.Id; } }
+
+        public FbxReader(string path):this(path,CancellationToken.None) { }
+        internal FbxReader(string path,CancellationToken token)
         {
-            if(p==IntPtr.Zero) return "";
-            int length=0; while(Marshal.ReadByte(p,length)!=0) length++;
-            byte[] data=new byte[length]; Marshal.Copy(p,data,0,length); return Encoding.UTF8.GetString(data);
+            FileName=Path.GetFullPath(path);
+            modified=File.GetLastWriteTimeUtc(FileName);
+            Start(token);
         }
-        public FbxReader(string path)
+
+        void Start(CancellationToken token)
         {
-            FileName=path;
-            try{context=bc_open(Encoding.UTF8.GetBytes(path+"\0"));}
-            catch(DllNotFoundException ex){
-                throw new InvalidOperationException("The FBX reader could not load. Keep Bfska.FbxBridge.dll and libfbxsdk.dll beside the application, and install the Microsoft Visual C++ 2015-2022 x64 runtime.",ex);
+            token.ThrowIfCancellationRequested();
+            if(File.GetLastWriteTimeUtc(FileName)!=modified)
+                throw new IOException("The FBX changed on disk. Reopen it before exporting.");
+            worker=Process.Start(new ProcessStartInfo(typeof(FbxReader).Assembly.Location,"--fbx-worker"){
+                UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden,
+                RedirectStandardInput=true,RedirectStandardOutput=true
+            });
+            try{
+                output=new BinaryWriter(new BufferedStream(worker.StandardInput.BaseStream));
+                input=new BinaryReader(new BufferedStream(worker.StandardOutput.BaseStream,65536));
+                using(token.Register(StopWorker)){
+                    using(var owner=Process.GetCurrentProcess())output.Write(owner.Id);
+                    output.Write(FileName);
+                    output.Flush();
+                    CheckResponse();
+                    Fps=input.ReadDouble();
+                    var loadedBones=new List<Bone>();
+                    int bones=input.ReadInt32();
+                    for(int i=0;i<bones;i++){
+                        var bone=new Bone{Name=input.ReadString(),Parent=input.ReadInt32()};
+                        for(int j=0;j<bone.RestTransform.Length;j++)bone.RestTransform[j]=input.ReadDouble();
+                        loadedBones.Add(bone);
+                    }
+                    // A cancelled native read may need a fresh worker. Keep the user's edited clip list.
+                    bool reopening=Clips.Count!=0;
+                    int count=input.ReadInt32();
+                    if(reopening&&count!=Clips.Count)throw new InvalidDataException("The FBX take list changed. Reopen the file.");
+                    for(int i=0;i<count;i++){
+                        string source=input.ReadString();
+                        double frames=input.ReadDouble();
+                        if(reopening&&(Clips[i].Source!=source||Clips[i].Frames!=frames))
+                            throw new InvalidDataException("The FBX take list changed. Reopen the file.");
+                        if(!reopening)Clips.Add(new Clip{Index=i,Source=source,Frames=frames,
+                            Name=source.Substring(source.IndexOf('|')+1)});
+                    }
+                    Bones=loadedBones;
+                }
+                token.ThrowIfCancellationRequested();
+            }catch(Exception ex){
+                ReleaseWorker();
+                token.ThrowIfCancellationRequested();
+                if(ex is EndOfStreamException)
+                    throw new IOException("The FBX worker exited while opening "+Path.GetFileName(FileName)+".",ex);
+                throw;
             }
-            if(context==IntPtr.Zero) throw new InvalidDataException(Utf8(bc_open_error()));
-            try {
-                Fps=bc_fps(context);
-                for(int i=0;i<bc_bone_count(context);i++){
-                    var bone=new Bone{Name=Utf8(bc_bone_name(context,i)),Parent=bc_bone_parent(context,i)};
-                    // Excluded or unkeyed joints still transmit motion to their children.
-                    for(int j=0;j<6;j++)bone.RestTransform[j]=bc_base_value(context,i,j+3);
-                    Bones.Add(bone);
-                }
-                if(Bones.Select(b=>b.Name).Distinct(StringComparer.Ordinal).Count()!=Bones.Count)
-                    throw new InvalidDataException("Duplicate bone names in FBX; rename them before exporting.");
-                for(int i=0;i<bc_stack_count(context);i++) {
-                    string source=Utf8(bc_stack_name(context,i));
-                    Clips.Add(new Clip{Index=i,Source=source,Name=source.Contains("|")?source.Substring(source.IndexOf('|')+1):source,Frames=bc_stack_frames(context,i)});
-                }
-                if(Clips.Count==0) throw new InvalidDataException("This FBX contains no animation takes.");
-            } catch { Dispose(); throw; }
         }
-        public AnimationData Read(Clip clip, Settings settings, CancellationToken token)
+
+        void CheckResponse()
+        {
+            string error=input.ReadString();
+            if(error.Length!=0)throw new InvalidDataException(error);
+        }
+
+        public AnimationData Read(Clip clip,Settings settings,CancellationToken token)
         {
             settings.Validate();
-            if(context==IntPtr.Zero) throw new ObjectDisposedException(nameof(FbxReader));
-            var result=new AnimationData{Name=clip.Name,Bones=Bones};
-            for(int b=0;b<Bones.Count;b++) {
-                token.ThrowIfCancellationRequested();
-                if(settings.ExcludedBones.Contains(Bones[b].Name)) continue;
-                for(int channel=0;channel<9;channel++) {
-                    if(channel<3 && !settings.ExportScale || channel>=6 && settings.ExcludedTranslations.Contains(Bones[b].Name)) continue;
-                    int count=bc_key_count(context,clip.Index,b,channel);
-                    if(count<0) throw new InvalidDataException(Bones[b].Name+": "+Utf8(bc_error(context)));
-                    if(count==0) continue;
-                    var data=new NativeKey[count];
-                    if(bc_read_keys(context,clip.Index,b,channel,data,count)<0)
-                        throw new InvalidDataException(Bones[b].Name+": "+Utf8(bc_error(context)));
-                    double scale=channel>=6?settings.TranslationScale:1;
-                    result.Channels.Add(new Channel{Bone=Bones[b].Name,Index=channel,Keys=data.Select(k=>new Key{Time=k.Time,Value=k.Value*scale,In=k.In*scale,Out=k.Out*scale}).ToList()});
+            token.ThrowIfCancellationRequested();
+            AnimationData data;
+            lock(gate){
+                if(disposed)throw new ObjectDisposedException(nameof(FbxReader));
+                if(worker==null)Start(token);
+                try{
+                    using(token.Register(StopWorker)){
+                        output.Write(clip.Index);output.Write(settings.ExportScale);output.Write(settings.TranslationScale);
+                        foreach(var bone in Bones){
+                            output.Write(settings.ExcludedBones.Contains(bone.Name));
+                            output.Write(settings.ExcludedTranslations.Contains(bone.Name));
+                        }
+                        output.Flush();
+                        CheckResponse();
+                        data=new AnimationData{Name=clip.Name,Bones=Bones,Start=input.ReadDouble(),End=input.ReadDouble()};
+                        int channels=input.ReadInt32();
+                        for(int i=0;i<channels;i++){
+                            var channel=new Channel{Bone=input.ReadString(),Index=input.ReadInt32()};
+                            int count=input.ReadInt32();
+                            for(int k=0;k<count;k++)channel.Keys.Add(new Key{Time=input.ReadDouble(),
+                                Value=input.ReadDouble(),In=input.ReadDouble(),Out=input.ReadDouble()});
+                            data.Channels.Add(channel);
+                        }
+                    }
+                    token.ThrowIfCancellationRequested();
+                }catch(Exception)when(token.IsCancellationRequested){
+                    ReleaseWorker();
+                    throw new OperationCanceledException(token);
+                }catch(IOException ex){
+                    ReleaseWorker();
+                    throw new IOException("Lost contact with the FBX worker while reading "+clip.Name+".",ex);
                 }
             }
-            if(result.Channels.Count==0) throw new InvalidDataException("No animation channels remain after applying the bone filters.");
-            result.Start=result.Channels.Min(c=>c.Keys[0].Time);
-            result.End=result.Channels.Max(c=>c.Keys.Last().Time);
-            // Base data stores complete XYZ groups. Preserve the FBX property value
-            // when only some axes in that group have animation curves.
-            foreach(var group in result.Channels.GroupBy(c=>new{c.Bone,Group=c.Index/3}).ToList()){
-                int bone=Bones.FindIndex(b=>b.Name==group.Key.Bone);
-                for(int axis=0;axis<3;axis++){
-                    int channel=group.Key.Group*3+axis;
-                    if(group.Any(c=>c.Index==channel))continue;
-                    double value=bc_base_value(context,bone,channel)*(channel>=6?settings.TranslationScale:1);
-                    result.Channels.Add(new Channel{Bone=group.Key.Bone,Index=channel,Keys=new List<Key>{new Key{Time=result.Start,Value=value}}});
-                }
-            }
-            if(clip.FrameLimit.HasValue)result.TrimEnd(clip.FrameLimit.Value);
-            result.SourceKeys=result.KeyCount;
-            foreach(var channel in result.Channels) {
-                if(settings.Reverse) channel.Keys=channel.Keys.AsEnumerable().Reverse().Select(k=>new Key{Time=result.Start+result.End-k.Time,Value=k.Value,In=-k.Out,Out=-k.In}).ToList();
-                double tolerance=channel.Index<3?settings.ScaleTolerance:channel.Index<6?settings.RotationTolerance:settings.TranslationTolerance;
-                // Even with reduction disabled, validate the source graph.
-                if(settings.Clean) {
-                    channel.SourceKeys=channel.Keys;
-                    channel.ReductionTolerance=tolerance;
-                    channel.Keys=CurveFitter.Fit(channel.Keys,tolerance,token);
-                }
-                else CurveFitter.Validate(channel.Keys);
-            }
-            return result;
+            data.PrepareCurves(clip,settings,token);
+            return data;
         }
-        public void Dispose() { if(context!=IntPtr.Zero) { bc_close(context); context=IntPtr.Zero; } }
+
+        void StopWorker()
+        {
+            try{if(!worker.HasExited)worker.Kill();}
+            catch(InvalidOperationException){ /* Worker already exited. */ }
+            catch(System.ComponentModel.Win32Exception)when(worker.HasExited){ /* Exited during Kill. */ }
+        }
+        void ReleaseWorker()
+        {
+            if(worker==null)return;
+            StopWorker();
+            worker.StandardInput.BaseStream.Dispose();
+            worker.StandardOutput.BaseStream.Dispose();
+            worker.Dispose();
+            worker=null;
+        }
+        public void Dispose()
+        {
+            lock(gate){
+                disposed=true;
+                ReleaseWorker();
+            }
+        }
     }
 }

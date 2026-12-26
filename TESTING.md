@@ -1,5 +1,14 @@
 # Initial Validation
 
+## FBX worker
+
+`Tests/run-tests.ps1 -FbxPath <file.fbx>` checks that only the child loads the
+Autodesk SDK, a rejected take does not corrupt the next read, and disposing the
+reader terminates the child. The existing option comparisons run through the
+same worker. Use an FBX with a keyed skeleton and at least one child bone.
+To check interactive cancellation, start loading a second large FBX, cancel it,
+and export from the original. Closing the editor should leave no worker behind.
+
 ## Native BOTW Wii U (2026-11-15)
 
 - Added the v4.5.0.3 Wii U output profile and BFRES reference reader. Native

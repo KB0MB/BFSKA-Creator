@@ -12,6 +12,7 @@ namespace BfskaCreator
         [STAThread]
         static int Main(string[] args)
         {
+            if(args.Length==1&&args[0]=="--fbx-worker")return Interop.FbxWorker.Run();
             Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
             try{
                 if(args.Length>0&&args[0]=="--self-test")return Tests.SelfTests.Run(args.Length>1?args[1]:Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"tests.log"));
@@ -28,7 +29,7 @@ namespace BfskaCreator
                 }
                 Application.ThreadException+=(s,e)=>MessageBox.Show(e.Exception.Message,"BFSKA Creator",MessageBoxButtons.OK,MessageBoxIcon.Error);
                 var main=new MainForm();
-                if(args.Length==1&&File.Exists(args[0]))main.Shown+=async(s,e)=>await main.LoadFile(args[0]);
+                if(args.Length>0&&Array.TrueForAll(args,File.Exists))main.Shown+=async(s,e)=>await main.LoadFiles(args);
                 Application.Run(main);return 0;
             }catch(Exception ex){
                 string log=Path.Combine(Path.GetTempPath(),"BfskaCreator-error.log");

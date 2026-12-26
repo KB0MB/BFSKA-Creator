@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using Syroot.Maths;
 using Syroot.NintenTools.NSW.Bfres;
+using SwitchSaver = Syroot.NintenTools.NSW.Bfres.Core.ResFileSaver;
 
 namespace BfskaCreator.Core
 {
@@ -17,6 +18,8 @@ namespace BfskaCreator.Core
     }
     public static class BfskaWriter
     {
+        internal const uint TotkVersion = 0x000A0000;
+        static readonly object SwitchExportLock = new object();
         public static readonly uint[] Offsets = {4,8,12,32,36,40,16,20,24};
         internal static readonly BoneAnimFlagsCurve[] Flags = {
             BoneAnimFlagsCurve.ScaleX,BoneAnimFlagsCurve.ScaleY,BoneAnimFlagsCurve.ScaleZ,
@@ -122,11 +125,13 @@ namespace BfskaCreator.Core
                 BoneAnim original;
                 if(referenceBones!=null && referenceBones.TryGetValue(bone.Name,out original))
                     bone.FlagsTransform|=original.FlagsTransform&BoneAnimFlagsTransform.SegmentScaleCompensate;
-                else if(data.Bones.Any(b=>b.Name==bone.Name&&b.Parent>=0))
+                // Without an FBX hierarchy, follow Toolbox's .anim convention for non-root tracks.
+                else if(data.HasHierarchy?data.Bones.Any(b=>b.Name==bone.Name&&b.Parent>=0):
+                    bone.Name.IndexOf("root",StringComparison.OrdinalIgnoreCase)<0)
                     bone.FlagsTransform|=BoneAnimFlagsTransform.SegmentScaleCompensate;
                 anim.BoneAnims.Add(bone);
             }
-            if(settings.Clean&&settings.SkeletonAware)
+            if(data.HasHierarchy&&settings.Clean&&settings.SkeletonAware)
                 SkeletonCompression.Apply(data,anim,settings,limits,token);
             anim.BindIndices=Enumerable.Repeat(ushort.MaxValue,anim.BoneAnims.Count).ToArray();
             if(string.IsNullOrWhiteSpace(settings.ReferencePath))PlayerUserData.Apply(anim,settings.AutoAssignUserData);
@@ -202,7 +207,29 @@ namespace BfskaCreator.Core
                 stem.Length==4&&(stem.StartsWith("COM")||stem.StartsWith("LPT"))&&stem[3]>='1'&&stem[3]<='9')
                 throw new InvalidDataException("Reserved Windows filename: "+name);
         }
+        // Keep verified files beside their destinations until the whole batch finishes.
+        internal sealed class PendingExport : IDisposable
+        {
+            internal readonly ExportResult Result;
+            string temp;
+            internal PendingExport(string temp,ExportResult result){this.temp=temp;Result=result;}
+            internal void Publish(bool overwrite)
+            {
+                if(overwrite&&File.Exists(Result.Path))File.Replace(temp,Result.Path,null);
+                else File.Move(temp,Result.Path);
+                temp=null;
+            }
+            public void Dispose(){if(temp!=null)File.Delete(temp);}
+        }
         public static ExportResult Export(AnimationData data,Settings settings,string directory,CancellationToken token)
+        {
+            using(var pending=Prepare(data,settings,directory,token)){
+                token.ThrowIfCancellationRequested();
+                pending.Publish(true);
+                return pending.Result;
+            }
+        }
+        internal static PendingExport Prepare(AnimationData data,Settings settings,string directory,CancellationToken token)
         {
             ValidateName(data.Name); settings.Validate(); token.ThrowIfCancellationRequested();
             uint version=settings.FullVersion;
@@ -225,16 +252,23 @@ namespace BfskaCreator.Core
                     var context=new ResFile{VersionMajor=version>>24,VersionMajor2=version>>16&255,VersionMinor=version>>8&255,VersionMinor2=version&255};
                     // The standalone exporter reads the cached full version.
                     typeof(ResFile).GetProperty("Version",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).SetValue(context,version);
-                    anim.Export(temp,context);loaded=new SkeletalAnim();loaded.Import(temp);
+                    // The Switch writer snapshots a process-wide flag when constructing each saver.
+                    lock(SwitchExportLock) {
+                        bool previous=SwitchSaver.ShareSkeletalFrameTables;
+                        try {
+                            SwitchSaver.ShareSkeletalFrameTables=version==TotkVersion&&settings.DeduplicateTotkFrames;
+                            anim.Export(temp,context);
+                        } finally { SwitchSaver.ShareSkeletalFrameTables=previous; }
+                    }
+                    loaded=new SkeletalAnim();loaded.Import(temp);
                 }
                 if(ReferenceVersion(temp)!=version)throw new InvalidDataException("BFSKA version header failed validation.");
                 Verify(data,anim,loaded,token,limits);
                 token.ThrowIfCancellationRequested();
-                if(File.Exists(path)) File.Replace(temp,path,null); else File.Move(temp,path);
-            } finally { if(File.Exists(temp)) File.Delete(temp); }
-            return new ExportResult{Path=path,Bytes=new FileInfo(path).Length,SourceKeys=data.SourceKeys,
-                AdaptiveLimits=limits.ToDictionary(pair=>(pair.Key.Bone,pair.Key.Index),pair=>pair.Value),
-                ExportKeys=anim.BoneAnims.Sum(b=>b.Curves.Sum(c=>c.Frames.Length)),Bones=anim.BoneAnims.Count};
+                return new PendingExport(temp,new ExportResult{Path=path,Bytes=new FileInfo(temp).Length,SourceKeys=data.SourceKeys,
+                    AdaptiveLimits=limits.ToDictionary(pair=>(pair.Key.Bone,pair.Key.Index),pair=>pair.Value),
+                    ExportKeys=anim.BoneAnims.Sum(b=>b.Curves.Sum(c=>c.Frames.Length)),Bones=anim.BoneAnims.Count});
+            } catch { File.Delete(temp); throw; }
         }
     }
 }

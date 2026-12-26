@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -31,6 +32,16 @@ namespace BfskaCreator.Tests
         {
             Directory.CreateDirectory(directory);long count=0;var lines=new List<string>();
             using(var reader=new FbxReader(fbx)){
+                using(var owner=Process.GetCurrentProcess())
+                using(var child=Process.GetProcessById(reader.WorkerId)){
+                    if(child.Id==owner.Id||HasSdk(owner)||!HasSdk(child))
+                        throw new Exception("The FBX SDK must run only in a dedicated worker.");
+                }
+                var filtered=new Settings{ExcludedBones=new HashSet<string>(reader.Bones.Select(b=>b.Name))};
+                try{
+                    reader.Read(reader.Clips[0],filtered,CancellationToken.None);
+                    throw new Exception("Expected an empty selection error from the worker.");
+                }catch(InvalidDataException ex)when(ex.Message.Contains("filters")){ }
                 var clip=reader.Clips[0];var baseline=reader.Read(clip,new Settings{Clean=false,ExportScale=true},CancellationToken.None);
                 string excluded=reader.Bones.First(b=>b.Parent>=0).Name;
                 var cases=new[]{
@@ -76,9 +87,18 @@ namespace BfskaCreator.Tests
                     var restored=reader.Read(clip,new Settings{Clean=false,ExportScale=true},CancellationToken.None);
                     if(restored.End!=baseline.End||restored.KeyCount!=baseline.KeyCount)throw new Exception("Original take was not restored.");
                 }
+                using(var child=Process.GetProcessById(reader.WorkerId)){
+                    reader.Dispose();
+                    if(!child.WaitForExit(3000))throw new Exception("The FBX worker survived reader disposal.");
+                }
+                lines.Add("PASS isolated FBX worker, recovery after a rejected take, and shutdown.");
             }
             lines.Add("PASS "+count+" real-FBX option comparisons.");
             File.WriteAllLines(Path.Combine(directory,"option-tests.log"),lines);return 0;
+        }
+        static bool HasSdk(Process process)
+        {
+            return process.Modules.Cast<ProcessModule>().Any(m=>string.Equals(m.ModuleName,"libfbxsdk.dll",StringComparison.OrdinalIgnoreCase));
         }
     }
 }
